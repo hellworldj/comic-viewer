@@ -81,6 +81,11 @@ static bool IsImage(const std::wstring& name) {
            e == L"ico" || e == L"jxr" || e == L"wdp";
 }
 
+static bool IsArchiveName(const std::wstring& name) {
+    std::wstring e = LowerExt(name);
+    return e == L"zip" || e == L"cbz" || e == L"7z" || e == L"rar" || e == L"cbr";
+}
+
 static std::wstring HumanSize(unsigned long long n) {
     wchar_t b[64];
     if (n < 1024ULL) swprintf(b, 64, L"%I64u B", n);
@@ -323,6 +328,7 @@ struct TreeNode {
     std::wstring path, name;
     int depth;
     bool expanded, hasSub;
+    bool isFile = false;      // 压缩包文件节点（zip/cbz/7z/rar/cbr）
 };
 
 struct Job { int idx; int kind; int targetW; int gen; int band; };  // kind 0=正图 1=缩略图，band<0 整页
@@ -779,7 +785,38 @@ static int PaneLeftWidth() { return g.viewMode ? (g.treeW + g.thumbW) : 0; }
 static int AreaX() { return PaneLeftWidth(); }
 static int AreaW() { return g.clientW - PaneLeftWidth(); }
 static int PageAreaH() { return g.clientH - g.statusH; }
-static int ThumbCellH() { return (int)((g.thumbW - 22) * 0.72) + g.smallPx + 16; }
+// 缩略图栏按网格排：单格有最小宽，栏拖得越宽列数越多
+static int ThumbPad() { return MulDiv(8, g.dpi, 96); }
+static int ThumbGapPx() { return MulDiv(6, g.dpi, 96); }
+static int ThumbMinCellW() { return MulDiv(108, g.dpi, 96); }
+static int ThumbCols() {
+    int inner = g.thumbW - 2 * ThumbPad();
+    int gap = ThumbGapPx();
+    if (inner < 1) return 1;
+    int c = (inner + gap) / (ThumbMinCellW() + gap);
+    return c < 1 ? 1 : c;
+}
+static int ThumbCellW() {
+    int inner = g.thumbW - 2 * ThumbPad();
+    int gap = ThumbGapPx();
+    int c = ThumbCols();
+    int w = (inner - (c - 1) * gap) / c;
+    return w < 40 ? 40 : w;
+}
+static int ThumbImgW() {          // 缩略图位图目标宽（缓存 key 也用它）
+    int w = ThumbCellW() - ThumbPad() * 2;
+    return w < 32 ? 32 : w;
+}
+static int ThumbRows() {
+    int c = ThumbCols();
+    return ((int)g.pages.size() + c - 1) / c;
+}
+static int ThumbImgH() {
+    int cellW = ThumbCellW();
+    int imgH = (int)(cellW * 0.78);
+    return imgH < 40 ? 40 : imgH;
+}
+static int ThumbCellH() { return ThumbImgH() + g.smallPx + MulDiv(20, g.dpi, 96); }
 
 static const int kBandDispH = 1200;     // 每片显示高（逻辑像素）
 static const int kBandTrigger = 2400;   // 显示高超过这个才分片
@@ -846,7 +883,7 @@ static int MaxTreeScroll() {
 }
 
 static int MaxThumbScroll() {
-    int m = (int)g.pages.size() * ThumbCellH() - PageAreaH();
+    int m = ThumbRows() * ThumbCellH() - PageAreaH();
     return m > 0 ? m : 0;
 }
 
@@ -939,12 +976,14 @@ static void SyncVisible() {
 static void SyncThumbs() {
     if (!g.viewMode || g.pages.empty()) return;
     int cellH = ThumbCellH();
-    int first = g.thumbScroll / cellH;
-    int last = (g.thumbScroll + PageAreaH()) / cellH + 1;
-    if (first < 0) first = 0;
+    int cols = ThumbCols();
+    int firstRow = g.thumbScroll / cellH;
+    int lastRow = (g.thumbScroll + PageAreaH()) / cellH + 1;
+    if (firstRow < 0) firstRow = 0;
+    int first = firstRow * cols;
+    int last = (lastRow + 1) * cols;
     if (last > (int)g.pages.size()) last = (int)g.pages.size();
-    int tw = g.thumbW - 22;
-    if (tw < 40) tw = 40;
+    int tw = ThumbImgW();
     std::unique_lock<std::mutex> lk(g.m);
     if ((int)g.pendThumb.size() != (int)g.pages.size())
         g.pendThumb.assign(g.pages.size(), 0);
@@ -1277,6 +1316,23 @@ static void KickThumbs() {
 }
 
 // ---------------------------------------------------------------- 三栏分隔条拖动
+// 缩略图命中：从坐标算出第几页，落在格子外返回 -1
+static int ThumbHitTest(int x, int y) {
+    if (!g.viewMode || g.pages.empty()) return -1;
+    int cellW = ThumbCellW(), cellH = ThumbCellH(), cols = ThumbCols();
+    int gap = ThumbGapPx(), pad = ThumbPad();
+    int relX = x - g.treeW - pad;
+    if (relX < 0) return -1;
+    int col = relX / (cellW + gap);
+    if (col >= cols) return -1;
+    if (relX - col * (cellW + gap) >= cellW) return -1;   // 落在格间缝里
+    int row = (y + g.thumbScroll) / cellH;
+    if (row < 0) return -1;
+    int idx = row * cols + col;
+    if (idx < 0 || idx >= (int)g.pages.size()) return -1;
+    return idx;
+}
+
 static int SplitHitTest(int x, int y) {
     if (!g.viewMode) return 0;
     if (y < 0 || y >= PageAreaH()) return 0;
@@ -1354,7 +1410,7 @@ static void AfterLoad(const std::wstring* jumpToName) {
                 _wcsicmp(g.pages[i].fsPath.c_str(), jumpToName->c_str()) == 0) {
                 ScrollTo(g.pages[i].y);
                 if (g.viewMode) {
-                    g.thumbScroll = (int)i * ThumbCellH();
+                    g.thumbScroll = ((int)i / ThumbCols()) * ThumbCellH();
                     int tm = MaxThumbScroll();
                     if (g.thumbScroll > tm) g.thumbScroll = tm;
                 }
@@ -1650,6 +1706,32 @@ static int CountSubDirs(const std::wstring& dir) {
     return (int)ListSubDirs(dir).size();
 }
 
+// 目录里的压缩包（zip/cbz/7z/rar/cbr），要在左侧树里当文件节点列出来
+static std::vector<std::wstring> ListArchiveFiles(const std::wstring& dir) {
+    std::vector<std::wstring> out;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (fd.cFileName[0] == L'.') continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (!IsArchiveName(fd.cFileName)) continue;
+        out.push_back(fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(out.begin(), out.end(), [](const std::wstring& a, const std::wstring& b) {
+        bool fa = IsFinalName(a), fb = IsFinalName(b);
+        if (fa != fb) return !fa;
+        return NaturalCmp(a, b) < 0;
+    });
+    return out;
+}
+
+static bool HasKids(const std::wstring& dir) {
+    if (CountSubDirs(dir) > 0) return true;
+    return !ListArchiveFiles(dir).empty();
+}
+
 static void WalkTree(const std::wstring& dir, int depth) {
     std::vector<std::wstring> subs = ListSubDirs(dir);
     for (size_t i = 0; i < subs.size(); i++) {
@@ -1658,10 +1740,22 @@ static void WalkTree(const std::wstring& dir, int depth) {
         n.path = p;
         n.name = subs[i];
         n.depth = depth;
-        n.hasSub = CountSubDirs(p) > 0;
+        n.hasSub = HasKids(p);
         n.expanded = g.expanded.count(p) > 0;
         g.nodes.push_back(n);
         if (n.expanded) WalkTree(p, depth + 1);
+    }
+    // 同一层目录之后，列出这一层的压缩包（点一下就直接打开）
+    std::vector<std::wstring> arcs = ListArchiveFiles(dir);
+    for (size_t i = 0; i < arcs.size(); i++) {
+        TreeNode n;
+        n.path = Join(dir, arcs[i].c_str());
+        n.name = arcs[i];
+        n.depth = depth;
+        n.hasSub = false;
+        n.expanded = false;
+        n.isFile = true;
+        g.nodes.push_back(n);
     }
 }
 
@@ -1672,7 +1766,7 @@ static void BuildTree() {
     root.path = g.rootDir;
     root.name = FileNameOf(g.rootDir);
     root.depth = 0;
-    root.hasSub = CountSubDirs(g.rootDir) > 0;
+    root.hasSub = HasKids(g.rootDir);
     root.expanded = g.expanded.count(g.rootDir) > 0;
     g.nodes.push_back(root);
     if (root.expanded) WalkTree(g.rootDir, 1);
@@ -1770,7 +1864,10 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
     for (int i = firstRow; i < lastRow; i++) {
         TreeNode& n = g.nodes[i];
         int y = y0 + i * rowH - g.treeScroll;
-        bool sel = (!g.dir.empty() && _wcsicmp(n.path.c_str(), g.dir.c_str()) == 0);
+        bool sel = n.isFile
+            ? (!g.arcLabel.empty() && _wcsicmp(n.name.c_str(), g.arcLabel.c_str()) == 0 &&
+               _wcsicmp(DirNameOf(n.path).c_str(), g.dir.c_str()) == 0)
+            : (!g.dir.empty() && _wcsicmp(n.path.c_str(), g.dir.c_str()) == 0);
         if (sel) {
             RECT r = { x0, y, x0 + w, y + rowH };
             HBRUSH hb2 = CreateSolidBrush(RGB(0xE3, 0xEF, 0xFA));
@@ -1789,11 +1886,20 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
             SelectObject(dc, ob);
             DeleteObject(tb);
         }
+        if (n.isFile) {
+            // 压缩包节点画个小方块图标，跟目录三角区分开
+            RECT ir = { x0 + pad + 1, y + rowH / 2 - 5, x0 + pad + 9, y + rowH / 2 + 4 };
+            HBRUSH ib = CreateSolidBrush(RGB(0xC9, 0xDF, 0xF5));
+            FillRect(dc, &ir, ib);
+            DeleteObject(ib);
+            FrameRect(dc, &ir, (HBRUSH)GetStockObject(GRAY_BRUSH));
+        }
         int tx = x0 + pad + 14;
         int tw = w - (tx - x0) - 10;
         std::wstring t = Ellipsize(dc, g.fontSmall, n.name, tw);
-        DrawTxt(dc, g.fontSmall, sel ? RGB(0x0B, 0x47, 0x8C) : RGB(0x33, 0x33, 0x33),
-                tx, y + (rowH - g.smallPx) / 2, t);
+        COLORREF tc = sel ? RGB(0x0B, 0x47, 0x8C)
+                     : n.isFile ? RGB(0x0F, 0x62, 0xB6) : RGB(0x33, 0x33, 0x33);
+        DrawTxt(dc, g.fontSmall, tc, tx, y + (rowH - g.smallPx) / 2, t);
     }
 
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xDD, 0xDD, 0xDD));
@@ -1811,20 +1917,24 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
     DeleteObject(hb);
     if (g.pages.empty()) return;
 
-    int cellH = ThumbCellH();
-    int thumbW = w - 24;
-    if (thumbW < 40) thumbW = 40;
+    int cellW = ThumbCellW(), cellH = ThumbCellH(), cols = ThumbCols();
+    int gap = ThumbGapPx(), pad = ThumbPad();
+    int imgW = ThumbImgW(), imgH = ThumbImgH();
     int cur = TopPageIndex();
 
-    int first = g.thumbScroll / cellH;
-    int last = (g.thumbScroll + h) / cellH + 1;
-    if (last > (int)g.pages.size()) last = (int)g.pages.size();
+    int firstRow = g.thumbScroll / cellH;
+    int lastRow = (g.thumbScroll + h) / cellH + 1;
+    if (lastRow > ThumbRows()) lastRow = ThumbRows();
+    int first = firstRow * cols;
+    int last = lastRow * cols;
 
     HDC mem = CreateCompatibleDC(dc);
-    for (int i = first; i < last; i++) {
+    for (int i = first; i < last && i < (int)g.pages.size(); i++) {
         Page& p = g.pages[i];
-        int y = y0 + i * cellH - g.thumbScroll;
-        RECT cell = { x0 + 8, y + 8, x0 + w - 8, y + cellH - 8 };
+        int row = i / cols, col = i % cols;
+        int cx = x0 + pad + col * (cellW + gap);
+        int cy = y0 + row * cellH - g.thumbScroll;
+        RECT cell = { cx, cy + 3, cx + cellW, cy + cellH - 3 };
         bool sel = (i == cur);
         bool marked = (i == g.selIndex);      // 手动选中（右键/单击缩略图）的那页
         HBRUSH cb = CreateSolidBrush(sel ? RGB(0xDC, 0xEA, 0xFB)
@@ -1845,19 +1955,18 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
             DeleteObject(sp);
         }
 
-        int thumbH = cellH - g.smallPx - 26;
-        int ix = x0 + (w - thumbW) / 2;
-        int iy = y + 12;
+        int ix = cx + (cellW - imgW) / 2;
+        int iy = cy + 6;
         bool drew = false;
         std::unique_lock<std::mutex> lk(g.m);
         if (p.thumb.hbm) {
-            int dw = thumbW, dh = thumbH;
+            int dw = imgW, dh = imgH;
             double k = (double)p.thumb.w / (p.thumb.h > 0 ? p.thumb.h : 1);
-            if (k > (double)thumbW / thumbH) dh = (int)(thumbW / k);
-            else dw = (int)(thumbH * k);
+            if (k > (double)imgW / imgH) dh = (int)(imgW / k);
+            else dw = (int)(imgH * k);
             if (dw < 1) dw = 1;
             if (dh < 1) dh = 1;
-            int dx = ix + (thumbW - dw) / 2, dy = iy + (thumbH - dh) / 2;
+            int dx = ix + (imgW - dw) / 2, dy = iy + (imgH - dh) / 2;
             HBITMAP ob = (HBITMAP)SelectObject(mem, p.thumb.hbm);
             SetStretchBltMode(dc, HALFTONE);
             SetBrushOrgEx(dc, 0, 0, nullptr);
@@ -1867,15 +1976,15 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
         }
         lk.unlock();
         if (!drew) {
-            RECT ir = { ix, iy, ix + thumbW, iy + thumbH };
+            RECT ir = { ix, iy, ix + imgW, iy + imgH };
             HBRUSH gb = CreateSolidBrush(p.thumbFailed ? RGB(0xE8, 0xD5, 0xD5) : RGB(0xDF, 0xDF, 0xDF));
             FillRect(dc, &ir, gb);
             DeleteObject(gb);
         }
-        std::wstring cap = Ellipsize(dc, g.fontSmall, FileNameOf(p.name), w - 24);
-        DrawTxt(dc, g.fontSmall, RGB(0x55, 0x55, 0x55), x0 + 12, y + cellH - g.smallPx - 12, cap);
+        std::wstring cap = Ellipsize(dc, g.fontSmall, FileNameOf(p.name), cellW - 8);
+        DrawTxt(dc, g.fontSmall, RGB(0x55, 0x55, 0x55), cx + 4, cy + cellH - g.smallPx - 6, cap);
     }
-    DeleteDC(mem);
+    DeleteDC(dc);
 
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xDD, 0xDD, 0xDD));
     HGDIOBJ op = SelectObject(dc, pen);
@@ -2105,7 +2214,7 @@ static void MakeFonts() {
         if (g.treeW < 160) g.treeW = 160;
     }
     if (!g.thumbWUser) {
-        g.thumbW = MulDiv(195, g.dpi, 96) + (g.fontLevel - 2) * MulDiv(26, g.dpi, 96);
+        g.thumbW = MulDiv(300, g.dpi, 96) + (g.fontLevel - 2) * MulDiv(26, g.dpi, 96);
         if (g.thumbW < 140) g.thumbW = 140;
     }
 
@@ -2224,7 +2333,7 @@ static void GotoPage(int idx) {
     ScrollTo(g.pages[idx].y);
     if (g.viewMode) {
         int cellH = ThumbCellH();
-        g.thumbScroll = idx * cellH;
+        g.thumbScroll = (idx / ThumbCols()) * cellH;
         int tm = MaxThumbScroll();
         if (g.thumbScroll > tm) g.thumbScroll = tm;
     }
@@ -2613,6 +2722,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int row = (y + g.treeScroll) / g.rowH;
                 if (row >= 0 && row < (int)g.nodes.size()) {
                     TreeNode n = g.nodes[row];
+                    if (n.isFile) { OpenPath(n.path); return 0; }
                     if (n.hasSub) ToggleNode(row);
                     g.dir = n.path;
                     LoadDir(n.path, nullptr);
@@ -2620,9 +2730,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (x < g.treeW + g.thumbW) {
-                int cellH = ThumbCellH();
-                int idx = (y + g.thumbScroll) / cellH;
-                if (idx >= 0 && idx < (int)g.pages.size()) {
+                int idx = ThumbHitTest(x, y);
+                if (idx >= 0) {
                     g.selIndex = idx;
                     GotoPage(idx);
                 }
@@ -2697,9 +2806,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         bool overPageArea = (cp.y >= 0 && cp.y < PageAreaH());
         if (g.viewMode && overPageArea && cp.x >= g.treeW && cp.x < g.treeW + g.thumbW) {
             // 缩略图上右键：先把它设为选中页，再出这一页的旋转菜单
-            int cellH = ThumbCellH();
-            int idx = (cp.y + g.thumbScroll) / cellH;
-            if (idx >= 0 && idx < (int)g.pages.size()) {
+            int idx = ThumbHitTest(cp.x, cp.y);
+            if (idx >= 0) {
                 g.selIndex = idx;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
