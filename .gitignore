@@ -21,3 +21,22 @@ dist/
 界面预览.png
 
 
+
+# C++ 版本地产物
+cpp/dist/
+cpp/thumbcache/
+cpp/extract_cache/
+cpp/config_cpp.ini
+cpp/*.exe
+cpp/dbg.txt
+cpp/大包/
+
+
+# C++ 版用的测试素材（体积大，不入库）
+示例图库/大包/
+示例图库/webp/
+示例图库/动图/
+示例图库/多页tif/
+示例图库/排话/
+示例图库/长图/
+
