@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cwctype>
 #include "third_party/miniz.h"
 #include <webp/decode.h>
 #include <webp/demux.h>
@@ -1984,6 +1985,40 @@ static int CountSubDirs(const std::wstring& dir) {
     return (int)ListSubDirs(dir).size();
 }
 
+// ---------------------------------------------------------------- 「作者 漫画名」识别
+// 文件夹名用「作者 空格 漫画名」命名时，谈出作者当分组节点用；不像作者的返回空
+static std::wstring AuthorOf(const std::wstring& name) {
+    size_t k = name.find(L' ');
+    if (k == std::wstring::npos || k == 0) return L"";
+    if (k + 1 >= name.size()) return L"";
+    std::wstring a = name.substr(0, k);
+    if (a.size() < 2 || a.size() > 24) return L"";
+    std::wstring l;
+    for (size_t i = 0; i < a.size(); i++) l.push_back((wchar_t)towlower((wint_t)a[i]));
+    // 「Vol 01」「第 12 话」这类序列词不能当作者
+    static const wchar_t* bad[] = { L"vol", L"vol.", L"ch", L"ch.", L"chapter", L"part", L"pt", L"ep", L"eps",
+                                    L"season", L"s", L"no", L"no.", L"final", L"end", L"sp", L"ova",
+                                    L"第", L"卷", L"话", L"册", L"集", L"篇", L"章", L"部", L"册子" };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+        if (l == bad[i]) return L"";
+    bool hasWord = false;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (iswalpha(a[i]) || a[i] >= 0x2E80) hasWord = true;
+        if (hasWord) break;
+    }
+    if (!hasWord) return L"";
+    return a;
+}
+
+// 「作者 漫画名」去掉作者前缀后的后半段
+static std::wstring TitleOf(const std::wstring& name) {
+    size_t k = name.find(L' ');
+    if (k == std::wstring::npos) return name;
+    size_t b = name.find_first_not_of(L' ', k);
+    if (b == std::wstring::npos) return name;
+    return name.substr(b);
+}
+
 // 目录里的压缩包（zip/cbz/7z/rar/cbr），要在左侧树里当文件节点列出来
 static std::vector<std::wstring> ListArchiveFiles(const std::wstring& dir) {
     std::vector<std::wstring> out;
@@ -2065,7 +2100,44 @@ static void ExpandAncestors(const std::wstring& dir) {
 
 static void WalkTree(const std::wstring& dir, int depth) {
     std::vector<std::wstring> subs = ListSubDirs(dir);
+    // 「作者 漫画名」：同一层里同一作者出现 ≥2 次才收进作者节点，单个的不动（避免误判）
+    std::map<std::wstring, std::vector<size_t> > byAuth;
     for (size_t i = 0; i < subs.size(); i++) {
+        std::wstring a = AuthorOf(subs[i]);
+        if (a.empty()) continue;
+        byAuth[a].push_back(i);
+    }
+    std::map<std::wstring, bool> emitted;
+    for (size_t i = 0; i < subs.size(); i++) {
+        std::wstring a = AuthorOf(subs[i]);
+        if (!a.empty() && byAuth[a].size() >= 2) {
+            if (emitted[a]) continue;
+            emitted[a] = true;
+            LogL(L"author group [" + a + L"] n=" + std::to_wstring(byAuth[a].size()));
+            TreeNode gn;
+            gn.path = L"::author|" + dir + L"|" + a;
+            gn.name = a + L"（" + std::to_wstring(byAuth[a].size()) + L"）";
+            gn.depth = depth;
+            gn.hasSub = true;
+            gn.isGroup = true;
+            gn.iconKey = L"::{59031A47-3F72-44A7-89C5-5595FE6B30EE}";   // 用户/作者图标
+            gn.expanded = g.expanded.count(gn.path) > 0;
+            g.nodes.push_back(gn);
+            if (gn.expanded) {
+                for (size_t k = 0; k < byAuth[a].size(); k++) {
+                    std::wstring nm = subs[byAuth[a][k]];
+                    TreeNode n;
+                    n.path = Join(dir, nm.c_str());
+                    n.name = nm;
+                    n.depth = depth + 1;
+                    n.hasSub = true;
+                    n.expanded = g.expanded.count(n.path) > 0;
+                    g.nodes.push_back(n);
+                    if (n.expanded) WalkTree(n.path, depth + 2);
+                }
+            }
+            continue;
+        }
         std::wstring p = Join(dir, subs[i].c_str());
         TreeNode n;
         n.path = p;
@@ -2750,8 +2822,87 @@ enum {
     IDM_B5, IDM_B10, IDM_B20, IDM_EXIF, IDM_F1, IDM_F2, IDM_F3, IDM_F4,
     IDM_3PANE, IDM_NEXT, IDM_PREV, IDM_EXIT,
     IDM_ROT_L, IDM_ROT_R, IDM_ROT_RESET, IDM_REFRESH, IDM_CONT, IDM_ZOOM_RESET,
-    IDM_ROT_ALL0, IDM_FULLMENU
+    IDM_ROT_ALL0, IDM_FULLMENU, IDM_ORGANIZE
 };
+
+// 按作者整理：把「作者 漫画名」的文件夹移动到 <当前目录>\<作者>\<漫画名>
+static void OrganizeByAuthor(HWND hwnd) {
+    std::wstring dir = g.dir;
+    std::vector<std::wstring> subs;
+    std::map<std::wstring, std::vector<size_t> > byAuth;
+    int totalGroups = 0, totalMoves = 0;
+    // 先看当前目录；当前目录没有可归组的（可能是连读切到了子目录），退回打开时的根目录
+    std::vector<std::wstring> cands;
+    if (!dir.empty()) cands.push_back(dir);
+    if (!g.rootDir.empty() && g.rootDir != dir) cands.push_back(g.rootDir);
+    for (size_t c = 0; c < cands.size(); c++) {
+        std::wstring d = cands[c];
+        if (g.arcLabel.size() && FileNameOf(d) == g.arcLabel) continue;   // 压缩包内部目录不整理
+        std::vector<std::wstring> ss = ListSubDirs(d);
+        std::map<std::wstring, std::vector<size_t> > ba;
+        for (size_t i = 0; i < ss.size(); i++) {
+            std::wstring a = AuthorOf(ss[i]);
+            if (!a.empty()) ba[a].push_back(i);
+        }
+        int grp = 0, mov = 0;
+        for (std::map<std::wstring, std::vector<size_t> >::iterator it = ba.begin(); it != ba.end(); ++it) {
+            if (it->second.size() < 2) continue;
+            grp++;
+            mov += (int)it->second.size();
+        }
+        if (mov > 0) { dir = d; subs = ss; byAuth = ba; totalGroups = grp; totalMoves = mov; break; }
+    }
+    LogL(L"organize dir=" + dir + L" groups=" + std::to_wstring(totalGroups) + L" moves=" + std::to_wstring(totalMoves));
+    if (dir.empty() || !totalMoves) {
+        MessageBoxW(hwnd, L"当前目录（以及打开时的根目录）里没找到「作者 漫画名」命名的文件夹。\n同一作者至少 2 个文件夹才会归组。",
+                    L"按作者整理", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    std::wstring plan;
+    int shownGroups = 0;
+    for (std::map<std::wstring, std::vector<size_t> >::iterator it = byAuth.begin(); it != byAuth.end(); ++it) {
+        if (it->second.size() < 2) continue;
+        if (shownGroups++ >= 40) { plan += L"…（只显示前 40 组）\n"; break; }
+        plan += L"【" + it->first + L"】\n";
+        for (size_t k = 0; k < it->second.size() && k < 12; k++) {
+            plan += L"    " + subs[it->second[k]] + L"  →  " + it->first + L"\\" + TitleOf(subs[it->second[k]]) + L"\n";
+        }
+        if (it->second.size() > 12)
+            plan += L"    …共 " + std::to_wstring(it->second.size()) + L" 个\n";
+    }
+    std::wstring msg = L"将执行 " + std::to_wstring(totalMoves) + L" 次移动，新建 " + std::to_wstring(totalGroups) + L" 个作者目录：\n\n" +
+                       plan + L"\n目录：" + dir + L"\n\n移动不可撤销，确认执行？";
+    if (MessageBoxW(hwnd, msg.c_str(), L"按作者整理 - 预览", MB_OKCANCEL | MB_ICONWARNING) != IDOK) return;
+
+    int okMoves = 0, errN = 0;
+    std::wstring errs;
+    for (std::map<std::wstring, std::vector<size_t> >::iterator it = byAuth.begin(); it != byAuth.end(); ++it) {
+        if (it->second.size() < 2) continue;
+        std::wstring adir = Join(dir, it->first.c_str());
+        CreateDirectoryW(adir.c_str(), nullptr);
+        for (size_t k = 0; k < it->second.size(); k++) {
+            const std::wstring& nm = subs[it->second[k]];
+            std::wstring oldP = Join(dir, nm.c_str());
+            std::wstring newP = Join(adir, TitleOf(nm).c_str());
+            if (GetFileAttributesW(newP.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                errN++;
+                if (errN <= 8) errs += L"目标已存在：" + it->first + L"\\" + TitleOf(nm) + L"\n";
+                continue;
+            }
+            if (MoveFileW(oldP.c_str(), newP.c_str())) okMoves++;
+            else {
+                errN++;
+                if (errN <= 8) errs += L"移动失败：" + nm + L"\n";
+            }
+        }
+    }
+    std::wstring done = L"已移动 " + std::to_wstring(okMoves) + L" 个文件夹。";
+    if (errN) done += L"\n跳过/失败 " + std::to_wstring(errN) + L" 个：\n" + errs;
+    LogL(L"organize: ok=" + std::to_wstring(okMoves) + L" err=" + std::to_wstring(errN));
+    BuildTree();
+    if (g.hwnd) { UpdateScrollBar(); InvalidateRect(g.hwnd, nullptr, FALSE); }
+    MessageBoxW(hwnd, done.c_str(), L"按作者整理", MB_OK | (errN ? MB_ICONWARNING : MB_ICONINFORMATION));
+}
 
 static void ShowMenu(HWND hwnd) {
     POINT pt;
@@ -2774,6 +2925,7 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subR, L"旋转");
 
     AppendMenuW(m, MF_STRING, IDM_REFRESH, L"刷新（重扫当前目录 / 压缩包）");
+    AppendMenuW(m, MF_STRING, IDM_ORGANIZE, L"按作者整理…（「作者 漫画名」→ 作者\\漫画名）");
     AppendMenuW(m, MF_STRING | (g.continueNext ? MF_CHECKED : 0), IDM_CONT, L"读完自动接下本");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_ZOOM_IN, L"放大");
@@ -3256,6 +3408,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     // 整行任意位置都能切换：点一下展开（并加载），再点一下收起，收起后不会换图
                     bool wasExpanded = g.expanded.count(n.path) > 0;
                     ToggleNode(row);
+                    if (n.isGroup) return 0;    // 分组节点（作者 / 快速访问 / 此电脑）只做展开收起
                     if (!wasExpanded) {
                         if (DirHasImages(n.path) || !ListArchiveFiles(n.path).empty()) {
                             g.dir = n.path;
@@ -3426,6 +3579,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_ROT_ALL0: RotateAllReset(); return 0;
         case IDM_FULLMENU: ShowMenu(hwnd); return 0;
         case IDM_REFRESH: RefreshCurrent(); return 0;
+        case IDM_ORGANIZE: OrganizeByAuthor(hwnd); return 0;
         case IDM_CONT: g.continueNext = !g.continueNext; return 0;
         case IDM_ZOOM_RESET: {
             g.zoomPct = 100;
