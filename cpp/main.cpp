@@ -26,6 +26,7 @@
 #include <cstdio>
 #include "third_party/miniz.h"
 #include <webp/decode.h>
+#include <webp/demux.h>
 
 // ---------------------------------------------------------------- 小工具
 template <class T> struct Com {
@@ -759,6 +760,39 @@ static bool IsWebpPage(const Page& p) {
 // 自带 libwebp 解码（不依赖系统 WIC，Win7 也能解），输出 WIC 位图供后续缩放/裁剪/旋转复用
 static bool WebpDecodeBitmap(const unsigned char* data, size_t n, Com<IWICBitmap>& bmp) {
     if (!data || n < 32 || !g_wic) return false;
+    // 先走 libwebpdemux 的动画解码器取第 1 帧：动画 webp（VP8X + ANIM）用 WebPDecode 解不出来，
+    // 静态 webp 也会被它当成单帧处理，所以统一走这里最稳。
+    {
+        WebPData d;
+        d.bytes = data;
+        d.size = n;
+        WebPAnimDecoderOptions opt;
+        WebPAnimDecoderOptionsInit(&opt);
+        opt.color_mode = MODE_BGRA;
+        opt.use_threads = 0;
+        WebPAnimDecoder* dec = WebPAnimDecoderNew(&d, &opt);
+        if (dec) {
+            WebPAnimInfo info;
+            ZeroMemory(&info, sizeof(info));
+            unsigned char* buf = nullptr;
+            int ts = 0;
+            bool got = WebPAnimDecoderGetInfo(dec, &info) != 0 &&
+                       info.canvas_width > 0 && info.canvas_height > 0 &&
+                       (long long)info.canvas_width * (long long)info.canvas_height <= 200LL * 1000 * 1000;
+            if (got) got = WebPAnimDecoderGetNext(dec, &buf, &ts) != 0 && buf != nullptr;
+            bool ok = false;
+            if (got) {
+                HRESULT hr = g_wic->CreateBitmapFromMemory(
+                    (UINT)info.canvas_width, (UINT)info.canvas_height, GUID_WICPixelFormat32bppBGRA,
+                    (UINT)(info.canvas_width * 4),
+                    (UINT)((size_t)info.canvas_width * info.canvas_height * 4), buf, &bmp);
+                ok = SUCCEEDED(hr);
+            }
+            WebPAnimDecoderDelete(dec);
+            if (ok) return true;
+            LogL(L"WEBP anim decode fail, fallback: bytes=" + std::to_wstring((unsigned long long)n));
+        }
+    }
     int w = 0, h = 0;
     if (!WebPGetInfo(data, n, &w, &h) || w <= 0 || h <= 0) return false;
     if ((long long)w * h > 200LL * 1000 * 1000) return false;
@@ -1345,9 +1379,7 @@ static void ProbeRange(std::vector<Page>& pages) {
                 out.push_back(p);
                 continue;
             }
-            p.natW = 400; p.natH = 600; p.failed = true;
-            out.push_back(p);
-            continue;
+            // webp 自己探不出来就往下走系统 WIC，别一上来就判死
         }
         if (p.zipIdx >= 0) {
             std::vector<unsigned char> data;
