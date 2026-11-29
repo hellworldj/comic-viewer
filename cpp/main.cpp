@@ -359,6 +359,23 @@ static std::map<std::wstring, HBITMAP>& IconMap() {
     return m;
 }
 
+// 目录统一用一张系统文件夹图标：几千个文件夹时不再逐个向 shell 要图（那会卡死几秒）
+static HICON StockHIcon(SHSTOCKICONID id) {
+    SHSTOCKICONINFO sii;
+    ZeroMemory(&sii, sizeof(sii));
+    sii.cbSize = sizeof(sii);
+    if (SUCCEEDED(SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_SMALLICON, &sii))) return sii.hIcon;
+    return nullptr;
+}
+static HICON FolderHIcon() {
+    static HICON h = StockHIcon(SIID_FOLDER);
+    return h;
+}
+static HICON ArcHIcon() {
+    static HICON h = StockHIcon(SIID_STUFFEDFOLDER);
+    return h;
+}
+
 static HBITMAP IconFor(const std::wstring& key, int px) {
     std::wstring ck = key + L"#" + std::to_wstring(px);
     std::map<std::wstring, HBITMAP>::iterator it = IconMap().find(ck);
@@ -2272,6 +2289,7 @@ static std::vector<std::pair<std::wstring, std::wstring>> QuickAccessItems() {
 }
 
 static void BuildTree() {
+    DWORD tBuild = GetTickCount();
     g.nodes.clear();
 
     // 快速访问：优先用 shell 里用户自己的那份（固定的文件夹、常用目录）；
@@ -2344,6 +2362,7 @@ static void BuildTree() {
 
     int m = MaxTreeScroll();
     if (g.treeScroll > m) g.treeScroll = m;
+    LogL(L"BuildTree nodes=" + std::to_wstring(g.nodes.size()) + L" ms=" + std::to_wstring(GetTickCount() - tBuild));
 }
 
 static void ToggleNode(int idx) {
@@ -2474,23 +2493,30 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
             SelectObject(dc, ob);
             DeleteObject(tb);
         }
-        // 图标直接取系统 shell 的那套（文件夹/盘符/压缩包/快捷方式都原样）
+        // 图标：目录/压缩包按类共用一张，只有盘符和特殊 shell 项才按路径取
         int ix = x0 + pad + 13;
         int ipx = 16, iy = y + (rowH - 16) / 2;
-        HBITMAP ihb = IconFor(n.iconKey.empty() ? n.path : n.iconKey, ipx);
         bool drewIcon = false;
-        if (ihb) {
-            HDC md = CreateCompatibleDC(dc);
-            if (md) {
-                HGDIOBJ ob = SelectObject(md, ihb);
-                BLENDFUNCTION bf;
-                bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0;
-                bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
-                if (!AlphaBlend(dc, ix, iy, ipx, ipx, md, 0, 0, ipx, ipx, bf))
-                    drewIcon = BitBlt(dc, ix, iy, ipx, ipx, md, 0, 0, SRCCOPY) != 0;
-                else drewIcon = true;
-                SelectObject(md, ob);
-                DeleteDC(md);
+        HICON stock = nullptr;
+        bool useShell = n.isGroup || (n.iconKey.size() == 3 && n.iconKey[1] == L':');   // 组节点/盘符数量少，按真实 shell 图标
+        if (!useShell) stock = n.isFile ? ArcHIcon() : FolderHIcon();
+        if (stock) drewIcon = DrawIconEx(dc, ix, iy, stock, ipx, ipx, 0, nullptr, DI_NORMAL) != 0;
+        HBITMAP ihb = nullptr;
+        if (!drewIcon) {
+            ihb = IconFor(n.iconKey.empty() ? n.path : n.iconKey, ipx);
+            if (ihb) {
+                HDC md = CreateCompatibleDC(dc);
+                if (md) {
+                    HGDIOBJ ob = SelectObject(md, ihb);
+                    BLENDFUNCTION bf;
+                    bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0;
+                    bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
+                    if (!AlphaBlend(dc, ix, iy, ipx, ipx, md, 0, 0, ipx, ipx, bf))
+                        drewIcon = BitBlt(dc, ix, iy, ipx, ipx, md, 0, 0, SRCCOPY) != 0;
+                    else drewIcon = true;
+                    SelectObject(md, ob);
+                    DeleteDC(md);
+                }
             }
         }
         if (!drewIcon) {
