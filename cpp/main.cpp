@@ -50,6 +50,19 @@ static std::wstring Join(const std::wstring& a, const wchar_t* b) {
     return a + L"\\" + b;
 }
 
+// 临时诊断日志：exe 目录 log.txt
+static int g_logFlag = -1;      // 设环境变量 READER_LOG=1 才写 log.txt，正式使用时零开销
+static void LogL(const std::wstring& s) {
+    if (g_logFlag < 0) g_logFlag = GetEnvironmentVariableW(L"READER_LOG", nullptr, 0) > 0 ? 1 : 0;
+    if (!g_logFlag) return;
+    FILE* fp = nullptr;
+    std::wstring p = Join(ExeDir(), L"log.txt");
+    _wfopen_s(&fp, p.c_str(), L"a, ccs=UTF-8");
+    if (!fp) return;
+    fwprintf(fp, L"%ls\n", s.c_str());
+    fclose(fp);
+}
+
 static std::wstring FileNameOf(const std::wstring& p) {
     size_t k = p.find_last_of(L'\\');
     return k == std::wstring::npos ? p : p.substr(k + 1);
@@ -198,6 +211,8 @@ static Dib MakeDib(int w, int h) {
     d.bits = bits; d.w = w; d.h = h;
     return d;
 }
+
+// DrawDib 定义见文件后半（依赖全局 g）
 
 // ---------------------------------------------------------------- 缩略图磁盘缓存
 static unsigned long long HashOf(const std::wstring& s) {
@@ -367,11 +382,13 @@ struct App {
     std::deque<Job> q;
     bool quit;
     int gen;
+    int dumpOnPaint = 0;    // 调试：环境变量 READER_DUMP 存在时每次绘制后存 dump.bmp
     std::vector<char> pendPage, pendThumb;
 
     HDC backDC;
     HBITMAP backBM;
     int backW, backH;
+    unsigned char* backBits = nullptr;   // DIB section 像素缓冲，抓帧直接读，绕开 GetPixel
 
     std::wstring stFile, stInfo, stPage, stZoom;
     std::wstring stHint;
@@ -399,6 +416,70 @@ struct App {
 };
 
 static App g;
+
+static inline unsigned BlendPx(unsigned a, unsigned b, int t) {   // t: 0..255
+    int ar = (int)((a >> 16) & 0xFF), ag = (int)((a >> 8) & 0xFF), ab = (int)(a & 0xFF);
+    int br = (int)((b >> 16) & 0xFF), bg = (int)((b >> 8) & 0xFF), bb = (int)(b & 0xFF);
+    int r = ar + (((br - ar) * t) >> 8);
+    int g2 = ag + (((bg - ag) * t) >> 8);
+    int b2 = ab + (((bb - ab) * t) >> 8);
+    return 0xFF000000u | ((unsigned)r << 16) | ((unsigned)g2 << 8) | (unsigned)b2;
+}
+
+// 把 DIB 像素双线性缩放写入 back buffer（GDI 位图绘制失败时的兜底）
+static void DrawDibSoft(int x, int y, int w, int h, const Dib& d) {
+    if (!d.bits || d.w <= 0 || d.h <= 0 || w <= 0 || h <= 0) return;
+    if (!g.backBits || g.backW <= 0 || g.backH <= 0) return;
+    int bw = g.backW, bh = g.backH;
+    const unsigned char* src = (const unsigned char*)d.bits;
+    unsigned char* dst = g.backBits;
+    int x0 = x < 0 ? 0 : x, x1 = x + w;
+    if (x1 > bw) x1 = bw;
+    int y0 = y < 0 ? 0 : y, y1 = y + h;
+    if (y1 > bh) y1 = bh;
+    if (x1 <= x0 || y1 <= y0) return;
+    for (int py = y0; py < y1; py++) {
+        long long syf = ((long long)(py - y) * d.h << 16) / h;
+        int sy0 = (int)(syf >> 16);
+        int ty = (int)((syf >> 8) & 0xFF);
+        if (sy0 >= d.h) sy0 = d.h - 1;
+        int sy1 = sy0 + 1 < d.h ? sy0 + 1 : d.h - 1;
+        const unsigned* r0 = (const unsigned*)(src + (size_t)sy0 * d.w * 4);
+        const unsigned* r1 = (const unsigned*)(src + (size_t)sy1 * d.w * 4);
+        unsigned* drow = (unsigned*)(dst + (size_t)py * bw * 4);
+        for (int px = x0; px < x1; px++) {
+            long long sxf = ((long long)(px - x) * d.w << 16) / w;
+            int sx0 = (int)(sxf >> 16);
+            int tx = (int)((sxf >> 8) & 0xFF);
+            if (sx0 >= d.w) sx0 = d.w - 1;
+            int sx1 = sx0 + 1 < d.w ? sx0 + 1 : d.w - 1;
+            unsigned c = BlendPx(BlendPx(r0[sx0], r0[sx1], tx), BlendPx(r1[sx0], r1[sx1], tx), ty);
+            drow[px] = c;
+        }
+    }
+}
+
+// 优先走 GDI（HALFTONE 缩小质量最好），失败再退回软件缩放
+static void DrawDib(HDC dc, int x, int y, int w, int h, const Dib& d) {
+    if (!d.bits || d.w <= 0 || d.h <= 0 || w <= 0 || h <= 0) return;
+    if (d.hbm) {
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP ob = (HBITMAP)SelectObject(mem, d.hbm);
+        if (ob) {
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, nullptr);
+            BOOL ok = (w == d.w && h == d.h)
+                          ? BitBlt(dc, x, y, w, h, mem, 0, 0, SRCCOPY)
+                          : StretchBlt(dc, x, y, w, h, mem, 0, 0, d.w, d.h, SRCCOPY);
+            SelectObject(mem, ob);
+            DeleteDC(mem);
+            if (ok) return;
+        } else {
+            DeleteDC(mem);
+        }
+    }
+    DrawDibSoft(x, y, w, h, d);
+}
 
 // 前置声明
 static void BuildTree();
@@ -673,7 +754,8 @@ static bool DecodePage(const Page& p, int targetW, int orient, int band, Dib& ou
                 ok = DecodeFrameEx(fr, targetW, orient, p.rot, band, p.bandDispH, p.dispH, out);
         }
     }
-    if (ok) return true;
+    if (ok) { LogL(L"Decode OK [" + p.name + L"] zip=" + std::to_wstring(p.zipIdx)); return true; }
+    LogL(L"Decode FAIL [" + p.name + L"] zip=" + std::to_wstring(p.zipIdx) + L" arc=" + std::to_wstring(p.zipArc));
     // 系统 WIC 解不了这个文件（Win7 没有 WebP 解码器 / 被改名的 webp）时，回退到自带 libwebp
     std::vector<unsigned char> data;
     if (PageImageBytes(p, data)) {
@@ -1346,7 +1428,8 @@ static void ApplySplitDrag(int x) {
     if (!g.viewMode || !g.dragSplit) return;
     int minTree = MulDiv(110, g.dpi, 96);
     int minThumb = MulDiv(100, g.dpi, 96);
-    int minPage = MulDiv(220, g.dpi, 96);
+    int minPage = MulDiv(300, g.dpi, 96);
+    if (g.clientW / 3 > minPage) minPage = g.clientW / 3;
     int maxW;
     if (g.dragSplit == 1) {
         int w = g.dragTree0 + (x - g.dragX0);
@@ -1479,6 +1562,7 @@ static bool LoadZipFile(const std::wstring& path) {
     if (g.rootDir.empty()) g.rootDir = g.dir;
     g.expanded.insert(g.rootDir);
     int arc = AddZip(path);
+    LogL(L"LoadZipFile [" + path + L"] AddZip=" + std::to_wstring(arc));
     if (arc < 0) {
         g.stFile = L"打不开这个压缩包";
         g.stInfo = path;
@@ -1489,6 +1573,7 @@ static bool LoadZipFile(const std::wstring& path) {
     }
     PushSource(1, path, FileNameOf(path), path, arc);
     ListZipImages(arc, g.pages);
+    LogL(L"ListZipImages pages=" + std::to_wstring(g.pages.size()));
     if (g.pages.empty()) {
         g.stFile = L"压缩包里没有图片";
         g.stInfo = path;
@@ -1662,6 +1747,7 @@ static bool LoadExtArchive(const std::wstring& path) {
 }
 
 static void OpenPath(const std::wstring& path) {
+    LogL(L"OpenPath [" + path + L"]");
     DWORD attr = GetFileAttributesW(path.c_str());
     if (attr == INVALID_FILE_ATTRIBUTES) return;
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
@@ -1788,10 +1874,21 @@ static void EnsureBack(int w, int h) {
     if (g.backDC && g.backW == w && g.backH == h) return;
     if (g.backBM) { DeleteObject(g.backBM); g.backBM = nullptr; }
     if (g.backDC) { DeleteDC(g.backDC); g.backDC = nullptr; }
+    g.backBits = nullptr;
     HDC screen = GetDC(nullptr);
     g.backDC = CreateCompatibleDC(screen);
-    g.backBM = CreateCompatibleBitmap(screen, w, h);
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;      // top-down，行序自顶向下
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    g.backBM = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     ReleaseDC(nullptr, screen);
+    g.backBits = (unsigned char*)bits;
     SelectObject(g.backDC, g.backBM);
     g.backW = w; g.backH = h;
 }
@@ -1928,7 +2025,6 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
     int first = firstRow * cols;
     int last = lastRow * cols;
 
-    HDC mem = CreateCompatibleDC(dc);
     for (int i = first; i < last && i < (int)g.pages.size(); i++) {
         Page& p = g.pages[i];
         int row = i / cols, col = i % cols;
@@ -1959,7 +2055,7 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
         int iy = cy + 6;
         bool drew = false;
         std::unique_lock<std::mutex> lk(g.m);
-        if (p.thumb.hbm) {
+        if (p.thumb.bits) {
             int dw = imgW, dh = imgH;
             double k = (double)p.thumb.w / (p.thumb.h > 0 ? p.thumb.h : 1);
             if (k > (double)imgW / imgH) dh = (int)(imgW / k);
@@ -1967,11 +2063,7 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
             if (dw < 1) dw = 1;
             if (dh < 1) dh = 1;
             int dx = ix + (imgW - dw) / 2, dy = iy + (imgH - dh) / 2;
-            HBITMAP ob = (HBITMAP)SelectObject(mem, p.thumb.hbm);
-            SetStretchBltMode(dc, HALFTONE);
-            SetBrushOrgEx(dc, 0, 0, nullptr);
-            StretchBlt(dc, dx, dy, dw, dh, mem, 0, 0, p.thumb.w, p.thumb.h, SRCCOPY);
-            SelectObject(mem, ob);
+            DrawDib(dc, dx, dy, dw, dh, p.thumb);
             drew = true;
         }
         lk.unlock();
@@ -1984,7 +2076,6 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
         std::wstring cap = Ellipsize(dc, g.fontSmall, FileNameOf(p.name), cellW - 8);
         DrawTxt(dc, g.fontSmall, RGB(0x55, 0x55, 0x55), cx + 4, cy + cellH - g.smallPx - 6, cap);
     }
-    DeleteDC(dc);
 
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xDD, 0xDD, 0xDD));
     HGDIOBJ op = SelectObject(dc, pen);
@@ -1995,8 +2086,6 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
 }
 
 static void PaintPages(HDC dc, int x0, int y0, int w, int h) {
-    HDC memPage = CreateCompatibleDC(dc);
-
     for (size_t i = 0; i < g.pages.size(); i++) {
         Page& p = g.pages[i];
         int y = y0 + p.y - g.scroll;
@@ -2014,31 +2103,16 @@ static void PaintPages(HDC dc, int x0, int y0, int w, int h) {
                 for (int b = 0; b < (int)p.bands.size(); b++) {
                     if (b < (int)p.bandReady.size() && !p.bandReady[b]) continue;
                     Dib& bd = p.bands[b];
-                    if (!bd.hbm) continue;
+                    if (!bd.bits) continue;
                     int by = y + b * p.bandDispH;
                     int bh = (b + 1 == p.bandCount) ? (p.dispH - b * p.bandDispH) : p.bandDispH;
                     if (bh <= 0) continue;
                     if (by > y0 + h || by + bh < y0) continue;
-                    HBITMAP ob = (HBITMAP)SelectObject(memPage, bd.hbm);
-                    if (bd.w == p.dispW && bh == bd.h) BitBlt(dc, ax, by, p.dispW, bh, memPage, 0, 0, SRCCOPY);
-                    else {
-                        SetStretchBltMode(dc, HALFTONE);
-                        SetBrushOrgEx(dc, 0, 0, nullptr);
-                        StretchBlt(dc, ax, by, p.dispW, bh, memPage, 0, 0, bd.w, bd.h, SRCCOPY);
-                    }
-                    SelectObject(memPage, ob);
+                    DrawDib(dc, ax, by, p.dispW, bh, bd);
                     drawn = (p.bandsDone >= p.bandCount) ? 1 : 2;
                 }
-            } else if (p.dib.hbm) {
-                HBITMAP ob = (HBITMAP)SelectObject(memPage, p.dib.hbm);
-                if (p.decodedW == p.dispW && p.dib.h == p.dispH) {
-                    BitBlt(dc, ax, y, p.dispW, p.dispH, memPage, 0, 0, SRCCOPY);
-                } else {
-                    SetStretchBltMode(dc, HALFTONE);
-                    SetBrushOrgEx(dc, 0, 0, nullptr);
-                    StretchBlt(dc, ax, y, p.dispW, p.dispH, memPage, 0, 0, p.dib.w, p.dib.h, SRCCOPY);
-                }
-                SelectObject(memPage, ob);
+            } else if (p.dib.bits) {
+                DrawDib(dc, ax, y, p.dispW, p.dispH, p.dib);
                 drawn = 1;
             }
         }
@@ -2064,8 +2138,9 @@ static void PaintPages(HDC dc, int x0, int y0, int w, int h) {
         int lw = TxtW(dc, g.fontSmall, s);
         DrawTxt(dc, g.fontSmall, RGB(0xA8, 0xA8, 0xA8), ax + p.dispW - lw - 8, y + 6, s);
     }
-    DeleteDC(memPage);
 }
+
+static void DumpBack();   // 调试用，定义在后
 
 static void PaintAll(HWND hwnd) {
     PAINTSTRUCT ps;
@@ -2129,6 +2204,49 @@ static void PaintAll(HWND hwnd) {
 
     BitBlt(hdc, 0, 0, g.clientW, g.clientH, g.backDC, 0, 0, SRCCOPY);
     EndPaint(hwnd, &ps);
+    if (g.dumpOnPaint) DumpBack();
+}
+
+// 调试用：从 DIB section 的像素缓冲直接取样（GetPixel 在 DDB/DWM 下会拿到陈旧或无效值）
+static void DumpBack() {
+    if (!g.backDC || !g.backBits || g.backW <= 0 || g.backH <= 0) return;
+    int w = g.backW, h = g.backH, step = 2;
+    int sw = w / step, sh = h / step;
+    if (sw < 1 || sh < 1) return;
+    GdiFlush();                     // GDI 批处理未 flush 时缓冲里还是旧像素
+    int nonBlack = 0;
+    std::vector<unsigned char> buf((size_t)sw * sh * 4, 0);
+    for (int y = 0; y < sh; y++) {
+        const unsigned char* row = g.backBits + (size_t)(y * step) * w * 4;
+        for (int x = 0; x < sw; x++) {
+            const unsigned char* p = row + (size_t)(x * step) * 4;
+            unsigned char* q = &buf[((size_t)y * sw + x) * 4];
+            q[0] = p[0]; q[1] = p[1]; q[2] = p[2]; q[3] = 255;
+            if (p[0] || p[1] || p[2]) nonBlack++;
+        }
+    }
+    BITMAPFILEHEADER fh;
+    ZeroMemory(&fh, sizeof(fh));
+    BITMAPINFOHEADER ih;
+    ZeroMemory(&ih, sizeof(ih));
+    ih.biSize = sizeof(ih);
+    ih.biWidth = sw;
+    ih.biHeight = -sh;
+    ih.biPlanes = 1;
+    ih.biBitCount = 32;
+    ih.biCompression = BI_RGB;
+    ih.biSizeImage = (DWORD)((size_t)sw * sh * 4);
+    fh.bfType = 0x4D42;
+    fh.bfOffBits = (DWORD)(sizeof(fh) + sizeof(ih));
+    fh.bfSize = fh.bfOffBits + ih.biSizeImage;
+    FILE* f = _wfopen(Join(ExeDir(), L"dump_small.bmp").c_str(), L"wb");
+    if (f) {
+        fwrite(&fh, sizeof(fh), 1, f);
+        fwrite(&ih, sizeof(ih), 1, f);
+        fwrite(buf.data(), 1, buf.size(), f);
+        fclose(f);
+    }
+    LogL(L"DumpBack sample " + std::to_wstring(sw) + L"x" + std::to_wstring(sh) + L" nonBlack=" + std::to_wstring(nonBlack));
 }
 
 // ---------------------------------------------------------------- 配置
@@ -2585,15 +2703,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.clientH = HIWORD(lp);
         if (wp != SIZE_MINIMIZED) {
             if (g.viewMode) {
-                // 窗口变窄时把两栏收进来，保证正图区还有地方
-                int minPage = MulDiv(220, g.dpi, 96);
+                // 正图区至少占客户区一半（且不小于 300 逻辑像素），两栏超出就压右栏
                 int minTree = MulDiv(110, g.dpi, 96);
                 int minThumb = MulDiv(100, g.dpi, 96);
-                if (g.treeW + g.thumbW + minPage > g.clientW) {
-                    g.thumbW = g.clientW - g.treeW - minPage;
-                    if (g.thumbW < minThumb) {
+                int minPage = MulDiv(300, g.dpi, 96);
+                if (g.clientW / 2 > minPage) minPage = g.clientW / 2;
+                int maxLeft = g.clientW - minPage;
+                if (maxLeft < minTree + minThumb) maxLeft = minTree + minThumb;
+                if (g.treeW + g.thumbW > maxLeft) {
+                    int t = maxLeft - g.treeW;
+                    if (t >= minThumb) {
+                        g.thumbW = t;
+                    } else {
                         g.thumbW = minThumb;
-                        g.treeW = g.clientW - g.thumbW - minPage;
+                        g.treeW = maxLeft - g.thumbW;
                         if (g.treeW < minTree) g.treeW = minTree;
                     }
                     g.treeWUser = g.thumbWUser = true;
@@ -2722,6 +2845,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int row = (y + g.treeScroll) / g.rowH;
                 if (row >= 0 && row < (int)g.nodes.size()) {
                     TreeNode n = g.nodes[row];
+                    LogL(L"tree click row=" + std::to_wstring(row) + L" isFile=" + (n.isFile ? L"1" : L"0") + L" [" + n.path + L"]");
                     if (n.isFile) { OpenPath(n.path); return 0; }
                     if (n.hasSub) ToggleNode(row);
                     g.dir = n.path;
@@ -2789,6 +2913,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case '[': RotateCurrent(-1); return 0;
         case ']': RotateCurrent(1); return 0;
         case VK_F5: RefreshCurrent(); return 0;
+        case VK_F12: DumpBack(); return 0;
         default: return DefWindowProcW(hwnd, msg, wp, lp);
         }
         ScrollTo(pos);
@@ -3007,6 +3132,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         g.clientH = rc.bottom;
     }
 
+    g.dumpOnPaint = GetEnvironmentVariableW(L"READER_DUMP", nullptr, 0) > 0;
     g.worker = std::thread(WorkerLoop);
 
     int argc = 0;
