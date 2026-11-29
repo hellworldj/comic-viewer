@@ -488,6 +488,7 @@ static void UpdateStatusText();
 static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo);
 static void SyncThumbs();
 static void SaveConfig();
+static void ExpandAncestors(const std::wstring& dir);
 
 // ---------------------------------------------------------------- WIC
 // 阅读视角旋转用的变换（rot: 1=左转90 2=180 3=右转90）
@@ -1540,15 +1541,18 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     ClearPages();
     ResetSources();
     g.dir = dir;
-    if (g.rootDir.empty()) g.rootDir = dir;
+    g.rootDir = dir;
+    ExpandAncestors(dir);
     g.arcLabel.clear();
     PushSource(0, dir, FileNameOf(dir), dir, -1);
     ListImages(dir, g.pages);
     if (g.pages.empty()) {
-        ListImagesRecursive(dir, L"", g.pages, 6);
+        // 点了盘符/大目录时不要深扫（会卡界面），只往下找少量层
+        bool isRootDrive = !dir.empty() && dir[dir.size() - 1] == L'\\' && dir.size() <= 3;
+        ListImagesRecursive(dir, L"", g.pages, isRootDrive ? 1 : 3);
     }
     if (g.pages.empty()) {
-        NoImagesText(L"这个位置没有图片");
+        NoImagesText(L"这里没有图片，点左边的文件夹继续往下找");
         return;
     }
     AfterLoad(jumpTo);
@@ -1559,8 +1563,7 @@ static bool LoadZipFile(const std::wstring& path) {
     ResetSources();
     g.dir = DirNameOf(path);
     g.arcLabel = FileNameOf(path);
-    if (g.rootDir.empty()) g.rootDir = g.dir;
-    g.expanded.insert(g.rootDir);
+    ExpandAncestors(g.dir);
     int arc = AddZip(path);
     LogL(L"LoadZipFile [" + path + L"] AddZip=" + std::to_wstring(arc));
     if (arc < 0) {
@@ -1730,8 +1733,7 @@ static bool LoadExtArchive(const std::wstring& path) {
     }
     g.dir = DirNameOf(path);
     g.arcLabel = FileNameOf(path);
-    if (g.rootDir.empty()) g.rootDir = g.dir;
-    g.expanded.insert(g.rootDir);
+    ExpandAncestors(g.dir);
     PushSource(2, out, FileNameOf(path), path, -1);
     ListImagesRecursive(out, L"", g.pages);
     if (g.pages.empty()) {
@@ -1752,8 +1754,7 @@ static void OpenPath(const std::wstring& path) {
     if (attr == INVALID_FILE_ATTRIBUTES) return;
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
         g.rootDir = path;
-        g.expanded.clear();
-        g.expanded.insert(path);
+        ExpandAncestors(path);
         LoadDir(path, nullptr);
         return;
     }
@@ -1818,6 +1819,36 @@ static bool HasKids(const std::wstring& dir) {
     return !ListArchiveFiles(dir).empty();
 }
 
+// 顶层就列所有盘符（不用再先"选文件夹"，直接一层层点下去）
+static std::vector<std::wstring> ListDrives() {
+    std::vector<std::wstring> out;
+    DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; i++) {
+        if (!(mask & (1u << i))) continue;
+        wchar_t p[4] = { (wchar_t)(L'A' + i), L':', L'\\', 0 };
+        UINT t = GetDriveTypeW(p);
+        if (t == DRIVE_UNKNOWN || t == DRIVE_NO_ROOT_DIR) continue;
+        out.push_back(std::wstring(p));
+    }
+    return out;
+}
+
+// 把某个目录的所有上级（一直到盘符根）都标记展开，树里就能看到它
+static void ExpandAncestors(const std::wstring& dir) {
+    if (dir.empty()) return;
+    std::wstring p = dir;
+    for (int guard = 0; guard < 40; guard++) {
+        g.expanded.insert(p);
+        size_t k = p.find_last_of(L'\\');
+        if (k == std::wstring::npos || k == 0) break;
+        std::wstring up = p.substr(0, k);
+        if (up.size() == 2 && up[1] == L':') up += L'\\';      // E: → E:\
+        if (up.size() <= 2) { g.expanded.insert(up); break; }
+        if (up == p) break;
+        p = up;
+    }
+}
+
 static void WalkTree(const std::wstring& dir, int depth) {
     std::vector<std::wstring> subs = ListSubDirs(dir);
     for (size_t i = 0; i < subs.size(); i++) {
@@ -1826,7 +1857,7 @@ static void WalkTree(const std::wstring& dir, int depth) {
         n.path = p;
         n.name = subs[i];
         n.depth = depth;
-        n.hasSub = HasKids(p);
+        n.hasSub = true;                     // 三角一律显示，展开时才真正读盘
         n.expanded = g.expanded.count(p) > 0;
         g.nodes.push_back(n);
         if (n.expanded) WalkTree(p, depth + 1);
@@ -1847,15 +1878,17 @@ static void WalkTree(const std::wstring& dir, int depth) {
 
 static void BuildTree() {
     g.nodes.clear();
-    if (g.rootDir.empty()) return;
-    TreeNode root;
-    root.path = g.rootDir;
-    root.name = FileNameOf(g.rootDir);
-    root.depth = 0;
-    root.hasSub = HasKids(g.rootDir);
-    root.expanded = g.expanded.count(g.rootDir) > 0;
-    g.nodes.push_back(root);
-    if (root.expanded) WalkTree(g.rootDir, 1);
+    std::vector<std::wstring> drv = ListDrives();
+    for (size_t i = 0; i < drv.size(); i++) {
+        TreeNode n;
+        n.path = drv[i];
+        n.name = std::wstring(1, drv[i][0]) + L":";
+        n.depth = 0;
+        n.hasSub = true;
+        n.expanded = g.expanded.count(drv[i]) > 0;
+        g.nodes.push_back(n);
+        if (n.expanded) WalkTree(drv[i], 1);
+    }
     int m = MaxTreeScroll();
     if (g.treeScroll > m) g.treeScroll = m;
 }
@@ -2665,7 +2698,7 @@ static void OpenFolderDlg() {
     CoTaskMemFree(p);
     if (!path.empty()) {
         g.rootDir = path;
-        g.expanded.clear();
+        ExpandAncestors(path);
         LoadDir(path, nullptr);
     }
 }
@@ -3142,7 +3175,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     } else if (!g.dir.empty()) {
         DWORD attr = GetFileAttributesW(g.dir.c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-            g.expanded.insert(g.dir);
+            ExpandAncestors(g.dir);
             LoadDir(g.dir, nullptr);
         }
     }
