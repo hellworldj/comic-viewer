@@ -3020,16 +3020,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int row = (y + g.treeScroll) / g.rowH;
                 if (row >= 0 && row < (int)g.nodes.size()) {
                     TreeNode n = g.nodes[row];
-                    int pad = 8 + n.depth * (g.uiPx / 2 + 6);
-                    bool onTri = n.hasSub && x >= pad - 6 && x <= pad + 30;  // 三角+图标热区
                     if (n.isFile) { OpenPath(n.path); return 0; }
-                    if (n.isGroup || onTri) { ToggleNode(row); return 0; }  // 点三角/分组：只展开收起，不切图
-                    if (!n.expanded) ToggleNode(row);                        // 点行内容：先展开
-                    if (DirHasImages(n.path) || !ListArchiveFiles(n.path).empty()) {
-                        g.dir = n.path;
-                        LoadDir(n.path, nullptr);
-                    } else {
-                        NoImagesText(L"这个文件夹没有图片，点左边的箭头继续往下展开");
+                    // 整行任意位置都能切换：点一下展开（并加载），再点一下收起，收起后不会换图
+                    bool wasExpanded = g.expanded.count(n.path) > 0;
+                    ToggleNode(row);
+                    if (!wasExpanded) {
+                        if (DirHasImages(n.path) || !ListArchiveFiles(n.path).empty()) {
+                            g.dir = n.path;
+                            LoadDir(n.path, nullptr);
+                        } else {
+                            NoImagesText(L"这个文件夹没有图片，点左边的箭头继续往下展开");
+                        }
                     }
                     return 0;
                 }
