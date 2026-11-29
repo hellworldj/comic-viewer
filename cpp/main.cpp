@@ -474,6 +474,17 @@ struct App {
     bool pendingRestore;           // 启动后第一次加载时跳到 posPage
     std::wstring posDir;           // 上次属于哪个目录（换目录就不跳页）
 
+    // 分批喂入：打开目录先只取前几张，滚到接近底部再补几张，避免大目录一次全读卡住
+    std::vector<std::wstring> feedNames;   // 当前正在喂的那一层里还没取的文件名
+    size_t feedNext = 0;
+    std::vector<std::wstring> feedSubs;    // 目录本身没图时，待扫的子目录（相对 g.dir）
+    size_t feedSubIdx = 0;
+    std::wstring feedCurDir;               // 正在喂的目录全路径
+    std::wstring feedCurRel;               // 相对 g.dir 的显示前缀
+    bool feedRecursive = false;
+    bool feedDone = true;
+    bool feedBusy = false;                 // 防重入
+
     App() : hwnd(nullptr), totalH(0), scroll(0), clientW(0), clientH(0), statusH(26),
             fontLevel(2), batch(10), autoExif(false), mode(0), fixedW(1400),
             viewMode(0), treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
@@ -560,6 +571,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo);
 static void SyncThumbs();
 static void SaveConfig();
 static void ExpandAncestors(const std::wstring& dir);
+static void FeedIfNearEnd();
 
 // ---------------------------------------------------------------- WIC
 // 阅读视角旋转用的变换（rot: 1=左转90 2=180 3=右转90）
@@ -1090,10 +1102,11 @@ static void ScrollTo(int pos) {
     int m = MaxScroll();
     if (pos < 0) pos = 0;
     if (pos > m) pos = m;
-    if (pos == g.scroll) { UpdateScrollBar(); return; }
+    if (pos == g.scroll) { UpdateScrollBar(); FeedIfNearEnd(); return; }
     g.scroll = pos;
     UpdateScrollBar();
     InvalidateRect(g.hwnd, nullptr, FALSE);
+    FeedIfNearEnd();
 }
 
 static int TopPageIndex() {
@@ -1328,13 +1341,18 @@ static void Evict() {
 }
 
 // ---------------------------------------------------------------- 目录 / zip 加载
-static bool ListImages(const std::wstring& dir, std::vector<Page>& out) {
-    out.clear();
+static bool PageLess(const std::wstring& a, const std::wstring& b) {
+    bool fa = IsFinalName(a), fb = IsFinalName(b);
+    if (fa != fb) return !fa;
+    return NaturalCmp(a, b) < 0;
+}
+
+// 只列图片文件名（排序好），不取大小，纯字符串活儿，几千个文件也很快
+static bool ListImageNames(const std::wstring& dir, std::vector<std::wstring>& names) {
+    names.clear();
     WIN32_FIND_DATAW fd;
-    std::wstring pat = Join(dir, L"*");
-    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return false;
-    std::vector<std::wstring> names;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (fd.cFileName[0] == L'.') continue;
@@ -1342,24 +1360,38 @@ static bool ListImages(const std::wstring& dir, std::vector<Page>& out) {
         names.push_back(fd.cFileName);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-    std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) {
-        bool fa = IsFinalName(a), fb = IsFinalName(b);
-        if (fa != fb) return !fa;
-        return NaturalCmp(a, b) < 0;
-    });
-    for (size_t i = 0; i < names.size(); i++) {
+    std::sort(names.begin(), names.end(), PageLess);
+    return true;
+}
+
+static void MakePage(const std::wstring& dir, const std::wstring& file, const std::wstring& rel, Page& p) {
+    p.name = rel.empty() ? file : (rel + L"/" + file);
+    p.fsPath = Join(dir, file.c_str());
+    std::wstring e = LowerExt(file);
+    for (size_t k = 0; k < e.size(); k++) e[k] = towupper(e[k]);
+    p.fmt = e;
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExW(p.fsPath.c_str(), GetFileExInfoStandard, &fa)) {
+        unsigned long long sz = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        p.sizeText = HumanSize(sz);
+    }
+}
+
+// limit：最多建几页（-1 = 全要）；rest：剩下的文件名交回去，等滚动时再取
+static bool ListImages(const std::wstring& dir, std::vector<Page>& out, size_t limit = (size_t)-1,
+                       std::vector<std::wstring>* rest = nullptr) {
+    out.clear();
+    std::vector<std::wstring> names;
+    if (!ListImageNames(dir, names)) return false;
+    size_t cnt = limit < names.size() ? limit : names.size();
+    for (size_t i = 0; i < cnt; i++) {
         Page p;
-        p.name = names[i];
-        p.fsPath = Join(dir, names[i].c_str());
-        std::wstring e = LowerExt(names[i]);
-        for (size_t k = 0; k < e.size(); k++) e[k] = towupper(e[k]);
-        p.fmt = e;
-        WIN32_FILE_ATTRIBUTE_DATA fa;
-        if (GetFileAttributesExW(p.fsPath.c_str(), GetFileExInfoStandard, &fa)) {
-            unsigned long long sz = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-            p.sizeText = HumanSize(sz);
-        }
+        MakePage(dir, names[i], L"", p);
         out.push_back(p);
+    }
+    if (rest) {
+        rest->clear();
+        for (size_t i = cnt; i < names.size(); i++) rest->push_back(names[i]);
     }
     return true;
 }
@@ -1404,6 +1436,76 @@ static void ListImagesRecursive(const std::wstring& dir, const std::wstring& rel
     }
     for (size_t i = 0; i < subs.size(); i++)
         ListImagesRecursive(Join(dir, subs[i].c_str()), rel.empty() ? subs[i] : (rel + L"/" + subs[i]), out, depth - 1);
+}
+
+// ---------------------------------------------------------------- 分批喂页
+// 打开目录不再一次把所有图片都建成页：先 5 张，滚到快到底部再补 5 张；
+// 目录本身没图时，按子目录一个一个往下喂，也是 5 张一批。
+static const int kFirstBatch = 5;
+
+static std::wstring RelToPath(const std::wstring& base, const std::wstring& rel) {
+    std::wstring p = rel;
+    for (size_t i = 0; i < p.size(); i++) if (p[i] == L'/') p[i] = L'\\';
+    return Join(base, p.c_str());
+}
+
+static std::vector<std::wstring> ListSubDirs(const std::wstring& dir);
+
+static void CollectSubDirs(const std::wstring& dir, const std::wstring& rel,
+                           std::vector<std::wstring>& out, int depth) {
+    if (depth <= 0) return;
+    std::vector<std::wstring> subs = ListSubDirs(dir);
+    for (size_t i = 0; i < subs.size(); i++) {
+        std::wstring r = rel.empty() ? subs[i] : (rel + L"/" + subs[i]);
+        out.push_back(r);
+        CollectSubDirs(Join(dir, subs[i].c_str()), r, out, depth - 1);
+    }
+}
+
+static void FeedReset() {
+    g.feedNames.clear();
+    g.feedNext = 0;
+    g.feedSubs.clear();
+    g.feedSubIdx = 0;
+    g.feedCurDir.clear();
+    g.feedCurRel.clear();
+    g.feedRecursive = false;
+    g.feedDone = true;
+    g.feedBusy = false;
+}
+
+// 换到下一个候选子目录；没图的子目录直接跳过
+static bool FeedLoadNextSub() {
+    while (g.feedSubIdx < g.feedSubs.size()) {
+        std::wstring rel = g.feedSubs[g.feedSubIdx++];
+        std::wstring full = RelToPath(g.dir, rel);
+        std::vector<std::wstring> names;
+        ListImageNames(full, names);
+        if (names.empty()) continue;
+        g.feedCurDir = full;
+        g.feedCurRel = rel;
+        g.feedNames.swap(names);
+        g.feedNext = 0;
+        return true;
+    }
+    return false;
+}
+
+// 往 g.pages 里补最多 want 页，返回真正补了几页
+static int FeedMore(int want) {
+    if (g.feedDone) return 0;
+    int added = 0;
+    while (added < want) {
+        if (g.feedNext >= g.feedNames.size()) {
+            if (!g.feedRecursive || !FeedLoadNextSub()) { g.feedDone = true; break; }
+            continue;
+        }
+        Page p;
+        MakePage(g.feedCurDir, g.feedNames[g.feedNext++], g.feedCurRel, p);
+        g.pages.push_back(p);
+        added++;
+    }
+    return added;
 }
 
 static void CloseAllZips() {
@@ -1699,6 +1801,31 @@ static void DrawSplitBars(HDC dc, int areaH) {
     DeleteObject(b2);
 }
 
+static void FeedIfNearEnd() {
+    if (g.feedDone || g.feedBusy || g.pages.empty()) return;
+    int pa = PageAreaH();
+    LogL(L"feedcheck scroll=" + std::to_wstring(g.scroll) + L" total=" + std::to_wstring(g.totalH) +
+         L" pa=" + std::to_wstring(pa) + L" pages=" + std::to_wstring(g.pages.size()));
+    if (g.totalH - (g.scroll + pa) > pa + pa / 2) return;   // 离底部还远就不读，省得白扫盘
+    g.feedBusy = true;
+    int added = FeedMore(kFirstBatch);
+    g.feedBusy = false;
+    if (added <= 0) return;
+    int keep = g.scroll;
+    LayoutPages();
+    g.scroll = keep;
+    UpdateScrollBar();
+    UpdateStatusText();
+    SyncVisible();
+    SyncThumbs();
+    KickThumbs();
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+    LogL(L"feed +" + std::to_wstring(added) + L" pages=" + std::to_wstring(g.pages.size()) +
+         L" left=" + std::to_wstring(g.feedNames.size() - g.feedNext) +
+         L" subs=" + std::to_wstring(g.feedSubs.size() - g.feedSubIdx) +
+         (g.feedDone ? L" done" : L""));
+}
+
 static void AfterLoad(const std::wstring* jumpToName) {
     ProbeRange(g.pages);
     g.selIndex = -1;
@@ -1768,16 +1895,27 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     ExpandAncestors(dir);
     g.arcLabel.clear();
     PushSource(0, dir, FileNameOf(dir), dir, -1);
-    ListImages(dir, g.pages);
+    FeedReset();
+    g.feedCurDir = dir;
+    ListImages(dir, g.pages, kFirstBatch, &g.feedNames);    // 先只读前 5 张
+    g.feedDone = g.feedNames.empty();
     if (g.pages.empty()) {
-        // 点了盘符/大目录时不要深扫（会卡界面），只往下找少量层
+        // 点了盘符/大目录时不要深扫（会卡界面），只往下找少量层；
+        // 子目录也是一批一批喂，不是一次全扫完
         bool isRootDrive = !dir.empty() && dir[dir.size() - 1] == L'\\' && dir.size() <= 3;
-        ListImagesRecursive(dir, L"", g.pages, isRootDrive ? 1 : 3);
+        CollectSubDirs(dir, L"", g.feedSubs, isRootDrive ? 1 : 3);
+        g.feedRecursive = true;
+        g.feedDone = g.feedSubs.empty();
+        FeedMore(kFirstBatch);
     }
     if (g.pages.empty()) {
         NoImagesText(L"这里没有图片，点左边的文件夹继续往下找");
         return;
     }
+    if (!g.pages.empty()) LogL(L"LoadDir pages=" + std::to_wstring(g.pages.size()) +
+                               L" feedLeft=" + std::to_wstring(g.feedNames.size()) +
+                               L" subs=" + std::to_wstring(g.feedSubs.size()) +
+                               (g.feedDone ? L" done" : L""));
     AfterLoad(jumpTo);
 }
 
@@ -2434,7 +2572,7 @@ static void UpdateStatusText() {
         wchar_t b[220];
         swprintf(b, 220, L"%dx%d   %ls   %ls", p.effW(), p.effH(), p.sizeText.c_str(), p.fmt.c_str());
         g.stInfo = b;
-        swprintf(b, 220, L"第 %d/%d 页", idx + 1, (int)g.pages.size());
+        swprintf(b, 220, L"第 %d/%d%s 页", idx + 1, (int)g.pages.size(), g.feedDone ? L"" : L"+");
         g.stPage = b;
         if (p.rot == 1 || p.rot == 3) g.stPage += L"  ·  已旋转";
         else if (p.rot == 2) g.stPage += L"  ·  已倒转";
@@ -3186,6 +3324,14 @@ static void ToggleViewMode() {
 }
 
 static void GotoPage(int idx) {
+    // 目标页还没喂出来（分批加载）就先补够，再跳
+    while (!g.feedDone && (int)g.pages.size() <= idx) {
+        if (FeedMore(kFirstBatch) <= 0) break;
+        int keepScroll = g.scroll;
+        LayoutPages();
+        g.scroll = keepScroll;
+        UpdateScrollBar();
+    }
     if (idx < 0 || idx >= (int)g.pages.size()) return;
     ScrollTo(g.pages[idx].y);
     if (g.viewMode) {
@@ -3485,6 +3631,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_PAINT:
+        FeedIfNearEnd();
         PaintAll(hwnd);
         return 0;
 
