@@ -13,6 +13,7 @@
 #include <commctrl.h>
 #include <wincodec.h>
 #include <string>
+#include <map>
 #include <vector>
 #include <deque>
 #include <set>
@@ -346,7 +347,53 @@ struct TreeNode {
     bool expanded, hasSub;
     bool isFile = false;      // 压缩包文件节点（zip/cbz/7z/rar/cbr）
     bool isGroup = false;     // 分组节点（快速访问 / 此电脑），不是真实路径
+    std::wstring iconKey;     // 取系统图标的路径或 shell 名（空则用 path）
 };
+
+// ---------------- 系统图标 / 盘符名称（直接借用 shell 的那套显示）
+static std::map<std::wstring, HBITMAP>& IconMap() {
+    static std::map<std::wstring, HBITMAP> m;
+    return m;
+}
+
+static HBITMAP IconFor(const std::wstring& key, int px) {
+    std::wstring ck = key + L"#" + std::to_wstring(px);
+    std::map<std::wstring, HBITMAP>::iterator it = IconMap().find(ck);
+    if (it != IconMap().end()) return it->second;
+    HBITMAP out = nullptr;
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(SHCreateItemFromParsingName(key.c_str(), nullptr, IID_PPV_ARGS(&item)) ) && item) {
+        IShellItemImageFactory* f = nullptr;
+        if (SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(&f))) && f) {
+            SIZE s = { px, px };
+            HBITMAP hb = nullptr;
+            if (SUCCEEDED(f->GetImage(s, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hb))) out = hb;
+            f->Release();
+        }
+        item->Release();
+    }
+    IconMap()[ck] = out;
+    return out;
+}
+
+static std::wstring DriveLabel(const std::wstring& root) {
+    wchar_t vol[64] = { 0 }, fs[64] = { 0 };
+    DWORD serial = 0, maxLen = 0, flags = 0;
+    std::wstring name;
+    UINT t = GetDriveTypeW(root.c_str());
+    if (GetVolumeInformationW(root.c_str(), vol, 64, &serial, &maxLen, &flags, fs, 64) && vol[0])
+        name = vol;
+    else
+        name = (t == DRIVE_REMOVABLE) ? L"可移动磁盘"
+             : (t == DRIVE_FIXED)     ? L"本地磁盘"
+             : (t == DRIVE_CDROM)     ? L"光盘"
+             : (t == DRIVE_REMOTE)    ? L"网络驱动器"
+             :                          L"磁盘";
+    name += L" (";
+    name += std::wstring(1, root[0]);
+    name += L":)";
+    return name;
+}
 
 struct Job { int idx; int kind; int targetW; int gen; int band; };  // kind 0=正图 1=缩略图，band<0 整页
 
@@ -1920,6 +1967,7 @@ static void BuildTree() {
         grp.depth = 0;
         grp.hasSub = true;
         grp.isGroup = true;
+        grp.iconKey = L"::{679F85CB-0220-4080-B29B-5540CC05AAB6}";   // 快速访问
         grp.expanded = g.expanded.count(L"::quick") > 0;
         g.nodes.push_back(grp);
         if (grp.expanded) {
@@ -1929,6 +1977,7 @@ static void BuildTree() {
                 TreeNode n;
                 n.path = p;
                 n.name = kQuick[i].name;
+                n.iconKey = p;
                 n.depth = 1;
                 n.hasSub = true;
                 n.expanded = g.expanded.count(p) > 0;
@@ -1945,6 +1994,7 @@ static void BuildTree() {
     pc.hasSub = true;
     pc.isGroup = true;
     pc.path = L"::computer";
+    pc.iconKey = L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";           // 此电脑
     pc.expanded = g.expanded.count(L"::computer") > 0;
     g.nodes.push_back(pc);
     if (pc.expanded) {
@@ -1952,7 +2002,8 @@ static void BuildTree() {
         for (size_t i = 0; i < drv.size(); i++) {
             TreeNode n;
             n.path = drv[i];
-            n.name = std::wstring(1, drv[i][0]) + L":";
+            n.name = DriveLabel(drv[i]);                                // 8T (D:) / 本地磁盘 (C:)
+            n.iconKey = drv[i];
             n.depth = 1;
             n.hasSub = true;
             n.expanded = g.expanded.count(drv[i]) > 0;
@@ -2088,22 +2139,33 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
             SelectObject(dc, ob);
             DeleteObject(tb);
         }
-        if (n.isFile) {
-            // 压缩包节点画个小方块图标，跟目录三角区分开
-            RECT ir = { x0 + pad + 1, y + rowH / 2 - 5, x0 + pad + 9, y + rowH / 2 + 4 };
-            HBRUSH ib = CreateSolidBrush(RGB(0xC9, 0xDF, 0xF5));
-            FillRect(dc, &ir, ib);
-            DeleteObject(ib);
-            FrameRect(dc, &ir, (HBRUSH)GetStockObject(GRAY_BRUSH));
-        } else if (n.isGroup) {
-            // 分组节点（快速访问/此电脑）画个文件夹块
-            RECT ir = { x0 + pad + 1, y + rowH / 2 - 4, x0 + pad + 11, y + rowH / 2 + 4 };
-            HBRUSH ib = CreateSolidBrush(RGB(0xFF, 0xD9, 0x8C));
+        // 图标直接取系统 shell 的那套（文件夹/盘符/压缩包/快捷方式都原样）
+        int ix = x0 + pad + 13;
+        int ipx = 16, iy = y + (rowH - 16) / 2;
+        HBITMAP ihb = IconFor(n.iconKey.empty() ? n.path : n.iconKey, ipx);
+        bool drewIcon = false;
+        if (ihb) {
+            HDC md = CreateCompatibleDC(dc);
+            if (md) {
+                HGDIOBJ ob = SelectObject(md, ihb);
+                BLENDFUNCTION bf;
+                bf.BlendOp = AC_SRC_OVER; bf.BlendFlags = 0;
+                bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
+                if (!AlphaBlend(dc, ix, iy, ipx, ipx, md, 0, 0, ipx, ipx, bf))
+                    drewIcon = BitBlt(dc, ix, iy, ipx, ipx, md, 0, 0, SRCCOPY) != 0;
+                else drewIcon = true;
+                SelectObject(md, ob);
+                DeleteDC(md);
+            }
+        }
+        if (!drewIcon) {
+            RECT ir = { ix + 3, iy + 3, ix + 11, iy + 13 };
+            HBRUSH ib = CreateSolidBrush(n.isFile ? RGB(0xC9, 0xDF, 0xF5) : RGB(0xFF, 0xD9, 0x8C));
             FillRect(dc, &ir, ib);
             DeleteObject(ib);
             FrameRect(dc, &ir, (HBRUSH)GetStockObject(GRAY_BRUSH));
         }
-        int tx = x0 + pad + 14;
+        int tx = ix + ipx + 4;
         int tw = w - (tx - x0) - 10;
         std::wstring t = Ellipsize(dc, g.fontSmall, n.name, tw);
         COLORREF tc = sel ? RGB(0x0B, 0x47, 0x8C)
@@ -2959,7 +3021,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (row >= 0 && row < (int)g.nodes.size()) {
                     TreeNode n = g.nodes[row];
                     int pad = 8 + n.depth * (g.uiPx / 2 + 6);
-                    bool onTri = n.hasSub && x >= pad - 5 && x <= pad + 14;  // 三角热区
+                    bool onTri = n.hasSub && x >= pad - 6 && x <= pad + 30;  // 三角+图标热区
                     if (n.isFile) { OpenPath(n.path); return 0; }
                     if (n.isGroup || onTri) { ToggleNode(row); return 0; }  // 点三角/分组：只展开收起，不切图
                     if (!n.expanded) ToggleNode(row);                        // 点行内容：先展开
