@@ -9,6 +9,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <knownfolders.h>
 #include <commctrl.h>
 #include <wincodec.h>
 #include <string>
@@ -344,6 +345,7 @@ struct TreeNode {
     int depth;
     bool expanded, hasSub;
     bool isFile = false;      // 压缩包文件节点（zip/cbz/7z/rar/cbr）
+    bool isGroup = false;     // 分组节点（快速访问 / 此电脑），不是真实路径
 };
 
 struct Job { int idx; int kind; int targetW; int gen; int band; };  // kind 0=正图 1=缩略图，band<0 整页
@@ -1819,9 +1821,32 @@ static bool HasKids(const std::wstring& dir) {
     return !ListArchiveFiles(dir).empty();
 }
 
+// 该目录自身（不含子目录）有没有图片，用来决定点目录时要不要直接加载
+static bool DirHasImages(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (fd.cFileName[0] == L'.') continue;
+        if (IsImage(fd.cFileName)) { found = true; break; }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
+}
+
+// 系统的已知文件夹（桌面/下载/文档/图片/音乐/视频），中文系统也能拿到真实路径
+static std::wstring KnownFolder(const GUID& id) {
+    wchar_t* p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)) && p) out = p;
+    if (p) CoTaskMemFree(p);
+    return out;
+}
+
 // 顶层就列所有盘符（不用再先"选文件夹"，直接一层层点下去）
-static std::vector<std::wstring> ListDrives() {
-    std::vector<std::wstring> out;
+static std::vector<std::wstring> ListDrives() {    std::vector<std::wstring> out;
     DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26; i++) {
         if (!(mask & (1u << i))) continue;
@@ -1878,17 +1903,64 @@ static void WalkTree(const std::wstring& dir, int depth) {
 
 static void BuildTree() {
     g.nodes.clear();
-    std::vector<std::wstring> drv = ListDrives();
-    for (size_t i = 0; i < drv.size(); i++) {
-        TreeNode n;
-        n.path = drv[i];
-        n.name = std::wstring(1, drv[i][0]) + L":";
-        n.depth = 0;
-        n.hasSub = true;
-        n.expanded = g.expanded.count(drv[i]) > 0;
-        g.nodes.push_back(n);
-        if (n.expanded) WalkTree(drv[i], 1);
+
+    // 快速访问（桌面 / 下载 / 文档 / 图片 / 音乐 / 视频），取系统的已知文件夹，本地化目录名也能对上
+    static const struct { const GUID* id; const wchar_t* name; } kQuick[] = {
+        { &FOLDERID_Desktop,   L"桌面" },
+        { &FOLDERID_Downloads, L"下载" },
+        { &FOLDERID_Documents, L"文档" },
+        { &FOLDERID_Pictures,  L"图片" },
+        { &FOLDERID_Music,     L"音乐" },
+        { &FOLDERID_Videos,    L"视频" },
+    };
+    {
+        TreeNode grp;
+        grp.name = L"快速访问";
+        grp.path = L"::quick";
+        grp.depth = 0;
+        grp.hasSub = true;
+        grp.isGroup = true;
+        grp.expanded = g.expanded.count(L"::quick") > 0;
+        g.nodes.push_back(grp);
+        if (grp.expanded) {
+            for (size_t i = 0; i < sizeof(kQuick) / sizeof(kQuick[0]); i++) {
+                std::wstring p = KnownFolder(*kQuick[i].id);
+                if (p.empty()) continue;
+                TreeNode n;
+                n.path = p;
+                n.name = kQuick[i].name;
+                n.depth = 1;
+                n.hasSub = true;
+                n.expanded = g.expanded.count(p) > 0;
+                g.nodes.push_back(n);
+                if (n.expanded) WalkTree(p, 2);
+            }
+        }
     }
+
+    // 此电脑（所有盘符）
+    TreeNode pc;
+    pc.name = L"此电脑";
+    pc.depth = 0;
+    pc.hasSub = true;
+    pc.isGroup = true;
+    pc.path = L"::computer";
+    pc.expanded = g.expanded.count(L"::computer") > 0;
+    g.nodes.push_back(pc);
+    if (pc.expanded) {
+        std::vector<std::wstring> drv = ListDrives();
+        for (size_t i = 0; i < drv.size(); i++) {
+            TreeNode n;
+            n.path = drv[i];
+            n.name = std::wstring(1, drv[i][0]) + L":";
+            n.depth = 1;
+            n.hasSub = true;
+            n.expanded = g.expanded.count(drv[i]) > 0;
+            g.nodes.push_back(n);
+            if (n.expanded) WalkTree(drv[i], 2);
+        }
+    }
+
     int m = MaxTreeScroll();
     if (g.treeScroll > m) g.treeScroll = m;
 }
@@ -2023,12 +2095,20 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
             FillRect(dc, &ir, ib);
             DeleteObject(ib);
             FrameRect(dc, &ir, (HBRUSH)GetStockObject(GRAY_BRUSH));
+        } else if (n.isGroup) {
+            // 分组节点（快速访问/此电脑）画个文件夹块
+            RECT ir = { x0 + pad + 1, y + rowH / 2 - 4, x0 + pad + 11, y + rowH / 2 + 4 };
+            HBRUSH ib = CreateSolidBrush(RGB(0xFF, 0xD9, 0x8C));
+            FillRect(dc, &ir, ib);
+            DeleteObject(ib);
+            FrameRect(dc, &ir, (HBRUSH)GetStockObject(GRAY_BRUSH));
         }
         int tx = x0 + pad + 14;
         int tw = w - (tx - x0) - 10;
         std::wstring t = Ellipsize(dc, g.fontSmall, n.name, tw);
         COLORREF tc = sel ? RGB(0x0B, 0x47, 0x8C)
-                     : n.isFile ? RGB(0x0F, 0x62, 0xB6) : RGB(0x33, 0x33, 0x33);
+                     : n.isFile ? RGB(0x0F, 0x62, 0xB6)
+                     : n.isGroup ? RGB(0x00, 0x00, 0x00) : RGB(0x33, 0x33, 0x33);
         DrawTxt(dc, g.fontSmall, tc, tx, y + (rowH - g.smallPx) / 2, t);
     }
 
@@ -2878,11 +2958,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 int row = (y + g.treeScroll) / g.rowH;
                 if (row >= 0 && row < (int)g.nodes.size()) {
                     TreeNode n = g.nodes[row];
-                    LogL(L"tree click row=" + std::to_wstring(row) + L" isFile=" + (n.isFile ? L"1" : L"0") + L" [" + n.path + L"]");
+                    int pad = 8 + n.depth * (g.uiPx / 2 + 6);
+                    bool onTri = n.hasSub && x >= pad - 5 && x <= pad + 14;  // 三角热区
                     if (n.isFile) { OpenPath(n.path); return 0; }
-                    if (n.hasSub) ToggleNode(row);
-                    g.dir = n.path;
-                    LoadDir(n.path, nullptr);
+                    if (n.isGroup || onTri) { ToggleNode(row); return 0; }  // 点三角/分组：只展开收起，不切图
+                    if (!n.expanded) ToggleNode(row);                        // 点行内容：先展开
+                    if (DirHasImages(n.path) || !ListArchiveFiles(n.path).empty()) {
+                        g.dir = n.path;
+                        LoadDir(n.path, nullptr);
+                    } else {
+                        NoImagesText(L"这个文件夹没有图片，点左边的箭头继续往下展开");
+                    }
+                    return 0;
                 }
                 return 0;
             }
@@ -3170,6 +3257,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    g.expanded.insert(L"::quick");        // 默认展开"快速访问"和"此电脑"，像资源管理器
+    g.expanded.insert(L"::computer");
     if (argc > 1) {
         OpenPath(argv[1]);
     } else if (!g.dir.empty()) {
