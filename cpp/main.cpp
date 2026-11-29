@@ -9,6 +9,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <shlguid.h>
 #include <knownfolders.h>
 #include <commctrl.h>
 #include <wincodec.h>
@@ -1948,10 +1949,72 @@ static void WalkTree(const std::wstring& dir, int depth) {
     }
 }
 
+// 直接向 shell 要「快速访问」的那一份列表（含用户自己固定的文件夹 + 常用项），
+// 就是资源管理器左边显示的那组，不是写死的六个标准文件夹
+static std::vector<std::pair<std::wstring, std::wstring>> QuickAccessItems() {
+    std::vector<std::pair<std::wstring, std::wstring>> out;
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    IShellFolder* desk = nullptr;
+    if (SUCCEEDED(SHGetDesktopFolder(&desk)) && desk) {
+        DWORD eaten = 0;
+        const wchar_t* names[2] = { L"::{679F85CB-0220-4080-B29B-5540CC05AAB6}",
+                                    L"shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}" };
+        for (int k = 0; k < 2 && !pidl; k++) {
+            HRESULT h = desk->ParseDisplayName(nullptr, nullptr, (LPWSTR)names[k], &eaten, &pidl, nullptr);
+            LogL(L"QA parse#" + std::to_wstring(k) + L" hr=" + std::to_wstring((long)h));
+        }
+    }
+    if (!pidl) {
+        HRESULT h2 = SHParseDisplayName(L"shell:::{679F85CB-0220-4080-B29B-5540CC05AAB6}", nullptr, &pidl, 0, nullptr);
+        LogL(L"QA SHParse shell hr=" + std::to_wstring((long)h2));
+    }
+    if (!pidl) {
+        if (desk) desk->Release();
+        return out;
+    }
+    if (desk) desk->Release();
+    IShellFolder* psf = nullptr;
+    HRESULT hr = SHBindToObject(nullptr, pidl, nullptr, IID_PPV_ARGS(&psf));
+    if (FAILED(hr) || !psf) {
+        LogL(L"QA bind failed");
+        CoTaskMemFree(pidl);
+        return out;
+    }
+    IEnumIDList* en = nullptr;
+    if (SUCCEEDED(psf->EnumObjects(nullptr, SHCONTF_FOLDERS, &en)) && en) {
+        LPITEMIDLIST child = nullptr;
+        while (en->Next(1, &child, nullptr) == S_OK && child) {
+            PIDLIST_ABSOLUTE abs = ILCombine(pidl, child);
+            std::wstring name, path;
+            if (abs) {
+                wchar_t buf[MAX_PATH * 2] = { 0 };
+                if (SHGetPathFromIDListW(abs, buf)) path = buf;
+                ILFree(abs);
+            }
+            SHFILEINFOW sfi;
+            ZeroMemory(&sfi, sizeof(sfi));
+            if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_DISPLAYNAME) && sfi.szDisplayName[0])
+                name = sfi.szDisplayName;
+            CoTaskMemFree(child);
+            if (!path.empty() && !name.empty()) {
+                out.push_back(std::make_pair(name, path));
+                LogL(L"QA item: " + name + L" [" + path + L"]");
+            }
+            if (out.size() >= 40) break;
+        }
+        en->Release();
+    }
+    psf->Release();
+    CoTaskMemFree(pidl);
+    LogL(L"QA count=" + std::to_wstring(out.size()));
+    return out;
+}
+
 static void BuildTree() {
     g.nodes.clear();
 
-    // 快速访问（桌面 / 下载 / 文档 / 图片 / 音乐 / 视频），取系统的已知文件夹，本地化目录名也能对上
+    // 快速访问：优先用 shell 里用户自己的那份（固定的文件夹、常用目录）；
+    // 取不到时才退回系统的六个标准已知文件夹
     static const struct { const GUID* id; const wchar_t* name; } kQuick[] = {
         { &FOLDERID_Desktop,   L"桌面" },
         { &FOLDERID_Downloads, L"下载" },
@@ -1971,18 +2034,24 @@ static void BuildTree() {
         grp.expanded = g.expanded.count(L"::quick") > 0;
         g.nodes.push_back(grp);
         if (grp.expanded) {
-            for (size_t i = 0; i < sizeof(kQuick) / sizeof(kQuick[0]); i++) {
-                std::wstring p = KnownFolder(*kQuick[i].id);
-                if (p.empty()) continue;
+            std::vector<std::pair<std::wstring, std::wstring>> items = QuickAccessItems();
+            if (items.empty()) {
+                for (size_t i = 0; i < sizeof(kQuick) / sizeof(kQuick[0]); i++) {
+                    std::wstring p = KnownFolder(*kQuick[i].id);
+                    if (p.empty()) continue;
+                    items.push_back(std::make_pair(std::wstring(kQuick[i].name), p));
+                }
+            }
+            for (size_t i = 0; i < items.size(); i++) {
                 TreeNode n;
-                n.path = p;
-                n.name = kQuick[i].name;
-                n.iconKey = p;
+                n.path = items[i].second;
+                n.name = items[i].first;
+                n.iconKey = n.path;
                 n.depth = 1;
                 n.hasSub = true;
-                n.expanded = g.expanded.count(p) > 0;
+                n.expanded = g.expanded.count(n.path) > 0;
                 g.nodes.push_back(n);
-                if (n.expanded) WalkTree(p, 2);
+                if (n.expanded) WalkTree(n.path, 2);
             }
         }
     }
