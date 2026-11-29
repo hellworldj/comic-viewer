@@ -1165,6 +1165,113 @@ static void SyncThumbs() {
     g.cv.notify_all();
 }
 
+// ---------------------------------------------------------------- 动画 webp 播放
+// 只播"当前视野最上面那页"的动画：滚走/换页会自动换目标，碰到非动画就停。
+struct AnimPlayer {
+    int pageIdx;
+    std::vector<unsigned char> data;
+    WebPAnimDecoder* dec;
+    Dib frame;
+    int targetW;
+    int lastTs;
+    DWORD nextTick;
+    int failIdx;    // 已判定"不是动图"的页，别反复探测
+    AnimPlayer() : pageIdx(-1), dec(nullptr), targetW(0), lastTs(0), nextTick(0), failIdx(-99) {}
+};
+static AnimPlayer g_anim;
+
+static void AnimClose() {
+    if (g_anim.dec) { WebPAnimDecoderDelete(g_anim.dec); g_anim.dec = nullptr; }
+    g_anim.data.clear();
+    g_anim.frame.Free();
+    g_anim.pageIdx = -1;
+    g_anim.targetW = 0;
+    g_anim.lastTs = 0;
+    g_anim.nextTick = 0;
+}
+
+static bool AnimGrab(int idx) {
+    if (idx < 0 || idx >= (int)g.pages.size()) return false;
+    Page& p = g.pages[idx];
+    if (!IsWebpPage(p) || p.bandCount > 0) return false;
+    std::vector<unsigned char> data;
+    if (!PageImageBytes(p, data)) return false;
+    WebPData d;
+    d.bytes = data.data();
+    d.size = data.size();
+    WebPAnimDecoderOptions opt;
+    WebPAnimDecoderOptionsInit(&opt);
+    opt.color_mode = MODE_BGRA;
+    opt.use_threads = 0;
+    WebPAnimDecoder* dec = WebPAnimDecoderNew(&d, &opt);
+    if (!dec) return false;
+    WebPAnimInfo info;
+    ZeroMemory(&info, sizeof(info));
+    if (!WebPAnimDecoderGetInfo(dec, &info) || info.frame_count <= 1 ||
+        info.canvas_width <= 0 || info.canvas_height <= 0) {
+        WebPAnimDecoderDelete(dec);   // 只有一帧，当静态图处理
+        return false;
+    }
+    AnimClose();
+    g_anim.pageIdx = idx;
+    g_anim.dec = dec;
+    g_anim.data.swap(data);
+    g_anim.targetW = p.dispW > 16 ? p.dispW : 16;
+    g_anim.lastTs = 0;
+    g_anim.nextTick = 0;
+    return true;
+}
+
+// 取下 1 帧画进 g_anim.frame，返回这帧该显示多久（毫秒），0 = 失败
+static int AnimNextFrame() {
+    if (!g_anim.dec || g_anim.pageIdx < 0 || g_anim.pageIdx >= (int)g.pages.size()) return 0;
+    if (!WebPAnimDecoderHasMoreFrames(g_anim.dec)) WebPAnimDecoderReset(g_anim.dec);
+    unsigned char* buf = nullptr;
+    int ts = 0;
+    if (!WebPAnimDecoderGetNext(g_anim.dec, &buf, &ts) || !buf) return 0;
+    WebPAnimInfo info;
+    ZeroMemory(&info, sizeof(info));
+    if (!WebPAnimDecoderGetInfo(g_anim.dec, &info)) return 0;
+    Com<IWICBitmap> bmp;
+    if (!g_wic || FAILED(g_wic->CreateBitmapFromMemory(
+                     (UINT)info.canvas_width, (UINT)info.canvas_height, GUID_WICPixelFormat32bppBGRA,
+                     (UINT)(info.canvas_width * 4),
+                     (UINT)((size_t)info.canvas_width * info.canvas_height * 4), buf, &bmp)))
+        return 0;
+    Page& p = g.pages[g_anim.pageIdx];
+    Dib out;
+    if (!DecodeFrameEx(bmp.p, g_anim.targetW, p.orientation, p.rot, -1, 0, 0, out)) return 0;
+    g_anim.frame.Free();
+    g_anim.frame = out;
+    int delay = (g_anim.lastTs > 0 && ts > g_anim.lastTs) ? (ts - g_anim.lastTs) : 100;
+    g_anim.lastTs = ts;
+    if (delay < 30) delay = 30;
+    if (delay > 1000) delay = 1000;
+    return delay;
+}
+
+static void AnimTick() {
+    if (!g.hwnd || !IsWindowVisible(g.hwnd)) return;
+    if (g.pages.empty()) { if (g_anim.dec) AnimClose(); return; }
+    int idx = TopPageIndex();
+    if (idx != g_anim.pageIdx) {
+        if (idx == g_anim.failIdx) return;
+        if (!AnimGrab(idx)) { if (g_anim.dec) AnimClose(); g_anim.failIdx = idx; return; }
+        g_anim.failIdx = -99;
+        int d0 = AnimNextFrame();
+        if (!d0) { AnimClose(); return; }
+        g_anim.nextTick = GetTickCount() + (DWORD)d0;
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        return;
+    }
+    if (!g_anim.dec) return;
+    if (GetTickCount() < g_anim.nextTick) return;
+    int d = AnimNextFrame();
+    if (!d) { AnimClose(); return; }
+    g_anim.nextTick = GetTickCount() + (DWORD)d;
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
 static void Evict() {
     long long budget = 700LL * 1000 * 1000;
     long long used = 0;
@@ -1431,6 +1538,8 @@ static void ProbeRange(std::vector<Page>& pages) {
 }
 
 static void ClearPages() {
+    AnimClose();
+    g_anim.failIdx = -99;
     {
         std::unique_lock<std::mutex> lk(g.m);
         g.gen++;
@@ -2378,7 +2487,11 @@ static void PaintPages(HDC dc, int x0, int y0, int w, int h) {
         FillRect(dc, &r, (HBRUSH)GetStockObject(WHITE_BRUSH));
 
         int drawn = 0;   // 0=没画 1=整页画出 2=画出部分分片
-        {
+        bool animPage = (g_anim.pageIdx == (int)i && g_anim.frame.bits && p.bandCount == 0);
+        if (animPage) {
+            DrawDib(dc, ax, y, p.dispW, p.dispH, g_anim.frame);
+            drawn = 1;
+        } else {
             std::unique_lock<std::mutex> lk(g.m);
             if (p.bandCount > 0 && !p.bands.empty()) {
                 for (int b = 0; b < (int)p.bands.size(); b++) {
@@ -3031,6 +3144,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
+        if (wp == 8) {          // 动画 webp 播放（当前页）
+            AnimTick();
+            return 0;
+        }
         if (wp == 7) {
             SyncThumbs();
             SyncVisible();
@@ -3422,6 +3539,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
     ShowWindow(g.hwnd, SW_SHOW);
     UpdateWindow(g.hwnd);
+    SetTimer(g.hwnd, 8, 40, nullptr);   // 动画 webp 播放时钟（没动图时空转，开销很小）
 
     {
         RECT rc;
