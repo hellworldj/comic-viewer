@@ -2691,7 +2691,7 @@ static void LoadConfig() {
     g.autoExif = IniInt(L"app", L"exif", 0) != 0;
     g.mode = IniInt(L"app", L"mode", 0);
     g.fixedW = IniInt(L"app", L"width", 1400);
-    g.viewMode = IniInt(L"app", L"view", 0);
+    g.viewMode = 0;   // 启动一律「浏览图」单栏，需要三栏双击/右键切换
     g.posPage = IniInt(L"app", L"pos", 0);
     g.continueNext = IniInt(L"app", L"cont", 1) != 0;
     g.zoomPct = IniInt(L"app", L"zoom", 100);
@@ -3527,11 +3527,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.lpszClassName = L"ComicViewerCpp";
     RegisterClassExW(&wc);
 
-    int x = IniInt(L"win", L"x", CW_USEDEFAULT);
-    int y = IniInt(L"win", L"y", CW_USEDEFAULT);
     int cx = IniInt(L"win", L"cx", 1400);
     int cy = IniInt(L"win", L"cy", 900);
-    if (x == CW_USEDEFAULT || y == CW_USEDEFAULT) { x = 0; y = 0; }
+    // 窗口固定贴屏幕右侧边界（工作区右沿对齐），宽度/高度沿用配置并钳到屏幕内
+    RECT wa = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0))
+        wa.right = GetSystemMetrics(SM_CXSCREEN), wa.bottom = GetSystemMetrics(SM_CYSCREEN), wa.left = wa.top = 0;
+    int waW = wa.right - wa.left, waH = wa.bottom - wa.top;
+    if (cx < 480) cx = 480;
+    if (cx > waW) cx = waW;
+    if (cy < 360) cy = 360;
+    if (cy > waH) cy = waH;
+    int x = wa.right - cx;
+    if (x < wa.left) x = wa.left;
+    int y = IniInt(L"win", L"y", wa.top);
+    if (y == (int)CW_USEDEFAULT || y < wa.top) y = wa.top;
+    if (y + cy > wa.bottom) y = wa.top;
     g.hwnd = CreateWindowExW(0, L"ComicViewerCpp", L"连续看图工具 · C++ 版 v3",
                              WS_OVERLAPPEDWINDOW | WS_VSCROLL,
                              x, y, cx, cy, nullptr, nullptr, hInst, nullptr);
