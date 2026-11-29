@@ -1086,6 +1086,16 @@ static int TopPageIndex() {
     return (int)g.pages.size() - 1;
 }
 
+// 视口中线所在的页：动图一滚到画面中间就开始读，不用等它顶到上沿
+static int CenterPageIndex() {
+    if (g.pages.empty()) return -1;
+    int mid = g.scroll + PageAreaH() / 2;
+    if (mid < g.scroll) mid = g.scroll;
+    for (size_t i = 0; i < g.pages.size(); i++)
+        if (g.pages[i].y + g.pages[i].dispH > mid) return (int)i;
+    return (int)g.pages.size() - 1;
+}
+
 static bool PageReady(Page& p, int want) {
     if (p.bandCount > 0) {
         if (p.decodedW != want) return false;
@@ -1256,11 +1266,13 @@ static int AnimNextFrame() {
 static void AnimTick() {
     if (!g.hwnd || !IsWindowVisible(g.hwnd)) return;
     if (g.pages.empty()) { if (g_anim.dec) AnimClose(); return; }
-    int idx = TopPageIndex();
+    int idx = CenterPageIndex();      // 以画面中线为准，动图不用等滚到上沿才开始读
     if (idx != g_anim.pageIdx) {
         if (idx == g_anim.failIdx) return;
         if (!AnimGrab(idx)) { if (g_anim.dec) AnimClose(); g_anim.failIdx = idx; return; }
         g_anim.failIdx = -99;
+        LogL(L"anim grab page=" + std::to_wstring(idx) + L" scroll=" + std::to_wstring(g.scroll) +
+             L" top=" + std::to_wstring(TopPageIndex()));
         int d0 = AnimNextFrame();
         if (!d0) { AnimClose(); return; }
         g_anim.nextTick = GetTickCount() + (DWORD)d0;
