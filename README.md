@@ -2,8 +2,6 @@
 
 一个专门用来看漫画、图集、扫描页的 Windows 桌面看图器（Windows 7 / 10 可用）：左边目录树、中间缩略图、右边一整条连续长图，滚轮往下滚就像翻书一样一路读下去。纯 Python + tkinter，没有 Electron、没有浏览器内核，几十 MB 内存就能开几百页的漫画。
 
-![界面截图](docs/screenshot.png)
-
 ## 下载
 
 **v1.2 绿色版（免装 Python，双击运行）**：[Releases v1.2](https://github.com/hellworldj/comic-viewer/releases/tag/v1.2) → 下载 `ComicViewer-v1.2-win64.exe`（24 MB，Windows 10/11 64 位）。
