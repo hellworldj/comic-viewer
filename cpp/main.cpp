@@ -2985,6 +2985,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_ACTIVATE:
+        // 窗口重新获得焦点时，重新枚举"快速访问"（用户在资源管理器里固定/取消固定后能跟上）
+        if (LOWORD(wp) != WA_INACTIVE) {
+            BuildTree();
+            UpdateScrollBar();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+
     case WM_PAINT:
         PaintAll(hwnd);
         return 0;
