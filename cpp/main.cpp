@@ -1599,61 +1599,69 @@ static bool ListZipImages(int arc, std::vector<Page>& out) {
     return true;
 }
 
-static void ProbeRange(std::vector<Page>& pages) {
-    std::vector<Page> out;
-    out.reserve(pages.size());
-    for (size_t i = 0; i < pages.size(); i++) {
-        Page p = pages[i];
-        int w = 0, h = 0, o = 1;
-        int frames = 1;
-        bool ok = false;
-        if (IsWebpPage(p)) {
-            std::vector<unsigned char> data;
-            if (PageImageBytes(p, data)) {
-                int ww = 0, hh = 0;
-                if (WebpProbeSize(data, &ww, &hh) && ww > 0 && hh > 0) {
-                    w = ww; h = hh; o = 1; frames = 1; ok = true;
-                }
+// 探测单页真实尺寸/朝向；frames 回传帧数，多帧展开交给调用方
+static bool ProbeOne(Page& p, int& frames) {
+    int w = 0, h = 0, o = 1;
+    frames = 1;
+    bool ok = false;
+    if (IsWebpPage(p)) {
+        std::vector<unsigned char> data;
+        if (PageImageBytes(p, data)) {
+            int ww = 0, hh = 0;
+            if (WebpProbeSize(data, &ww, &hh) && ww > 0 && hh > 0) {
+                w = ww; h = hh; o = 1; frames = 1; ok = true;
             }
-            if (ok) {
-                p.natW = w; p.natH = h; p.orientation = o;
-                out.push_back(p);
-                continue;
-            }
-            // webp 自己探不出来就往下走系统 WIC，别一上来就判死
         }
-        if (p.zipIdx >= 0) {
-            std::vector<unsigned char> data;
-            if (ZipEntryData(p.zipArc, p.zipIdx, data)) {
-                Com<IWICBitmapDecoder> dec;
-                ok = WicOpenMem(data.data(), data.size(), 0, dec, w, h, o);
-                if (ok) {
-                    UINT n = 1;
-                    if (SUCCEEDED(dec->GetFrameCount(&n)) && n > 1) frames = (int)n;
-                }
-            }
-        } else {
+        if (ok) {
+            p.natW = w; p.natH = h; p.orientation = o;
+            return true;
+        }
+        // webp 自己探不出来就往下走系统 WIC，别一上来就判死
+    }
+    if (p.zipIdx >= 0) {
+        std::vector<unsigned char> data;
+        if (ZipEntryData(p.zipArc, p.zipIdx, data)) {
             Com<IWICBitmapDecoder> dec;
-            ok = WicOpenFile(p.fsPath, 0, dec, w, h, o);
+            ok = WicOpenMem(data.data(), data.size(), 0, dec, w, h, o);
             if (ok) {
                 UINT n = 1;
                 if (SUCCEEDED(dec->GetFrameCount(&n)) && n > 1) frames = (int)n;
             }
         }
-        if (!ok) {
-            std::vector<unsigned char> data;
-            int ww = 0, hh2 = 0;
-            if (PageImageBytes(p, data) && WebpProbeSize(data, &ww, &hh2) && ww > 0 && hh2 > 0) {
-                w = ww; h = hh2; o = 1; frames = 1; ok = true;
-            }
+    } else {
+        Com<IWICBitmapDecoder> dec;
+        ok = WicOpenFile(p.fsPath, 0, dec, w, h, o);
+        if (ok) {
+            UINT n = 1;
+            if (SUCCEEDED(dec->GetFrameCount(&n)) && n > 1) frames = (int)n;
         }
-        if (!ok) {
-            p.natW = 400; p.natH = 600; p.failed = true;
+    }
+    if (!ok) {
+        std::vector<unsigned char> data;
+        int ww = 0, hh2 = 0;
+        if (PageImageBytes(p, data) && WebpProbeSize(data, &ww, &hh2) && ww > 0 && hh2 > 0) {
+            w = ww; h = hh2; o = 1; frames = 1; ok = true;
+        }
+    }
+    if (!ok) {
+        p.natW = 400; p.natH = 600; p.failed = true;
+        return false;
+    }
+    if (o >= 5 && o <= 8) { int t = w; w = h; h = t; }
+    p.natW = w; p.natH = h; p.orientation = o;
+    return true;
+}
+
+static void ProbeRange(std::vector<Page>& pages) {
+    std::vector<Page> out;
+    out.reserve(pages.size());
+    for (size_t i = 0; i < pages.size(); i++) {
+        Page p = pages[i];
+        int frames = 1;
+        if (!ProbeOne(p, frames)) {
             out.push_back(p);
             continue;
         }
-        if (o >= 5 && o <= 8) { int t = w; w = h; h = t; }
-        p.natW = w; p.natH = h; p.orientation = o;
         bool multi = frames > 1 && (p.fmt == L"GIF" || p.fmt == L"TIF" || p.fmt == L"TIFF" || p.fmt == L"WEBP");
         if (multi) {
             for (int f = 0; f < frames; f++) {
@@ -1669,6 +1677,17 @@ static void ProbeRange(std::vector<Page>& pages) {
         }
     }
     pages.swap(out);
+}
+
+// 批次追加进来的新页只补尺寸，不展开多帧：保证 g.pages 索引与 feed 顺序一致
+static void ProbeAppend(std::vector<Page>& pages, size_t from) {
+    if (from >= pages.size()) return;
+    for (size_t i = from; i < pages.size(); i++) {
+        Page& p = pages[i];
+        if (p.natW > 0 && p.natH > 0) continue;
+        int frames = 1;
+        ProbeOne(p, frames);
+    }
 }
 
 static void ClearPages() {
@@ -1808,9 +1827,11 @@ static void FeedIfNearEnd() {
          L" pa=" + std::to_wstring(pa) + L" pages=" + std::to_wstring(g.pages.size()));
     if (g.totalH - (g.scroll + pa) > pa + pa / 2) return;   // 离底部还远就不读，省得白扫盘
     g.feedBusy = true;
+    size_t before = g.pages.size();
     int added = FeedMore(kFirstBatch);
     g.feedBusy = false;
     if (added <= 0) return;
+    ProbeAppend(g.pages, before);      // 新页先补真实尺寸，否则布局只有默认 400×600 的怪尺寸
     int keep = g.scroll;
     LayoutPages();
     g.scroll = keep;
@@ -1819,10 +1840,19 @@ static void FeedIfNearEnd() {
     SyncVisible();
     SyncThumbs();
     KickThumbs();
+    if (g.viewMode) {                  // 缩略图栏跟着当前页走，别让新读的图留在看不见的下方
+        int cols = ThumbCols() > 0 ? ThumbCols() : 1;
+        int want = (TopPageIndex() / cols) * ThumbCellH();
+        int tm = MaxThumbScroll();
+        if (want > tm) want = tm;
+        if (want < 0) want = 0;
+        g.thumbScroll = want;
+    }
     InvalidateRect(g.hwnd, nullptr, FALSE);
     LogL(L"feed +" + std::to_wstring(added) + L" pages=" + std::to_wstring(g.pages.size()) +
          L" left=" + std::to_wstring(g.feedNames.size() - g.feedNext) +
          L" subs=" + std::to_wstring(g.feedSubs.size() - g.feedSubIdx) +
+         L" newSize=" + std::to_wstring(g.pages[before].natW) + L"x" + std::to_wstring(g.pages[before].natH) +
          (g.feedDone ? L" done" : L""));
 }
 
