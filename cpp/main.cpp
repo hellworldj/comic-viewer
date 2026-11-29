@@ -2022,6 +2022,11 @@ static void ToggleNode(int idx) {
     if (g.expanded.count(p)) g.expanded.erase(p);
     else g.expanded.insert(p);
     BuildTree();
+    UpdateScrollBar();
+    if (g.hwnd) {
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        UpdateWindow(g.hwnd);      // 立刻重画，点了就能看到展开/收起
+    }
 }
 
 // ---------------------------------------------------------------- 绘制
