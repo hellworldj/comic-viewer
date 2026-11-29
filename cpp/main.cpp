@@ -414,6 +414,8 @@ struct App {
     int mode;
     int fixedW;
 
+    int orgSep;        // 归类分隔符位掩码：1=空格 2=下划线 4=竖线
+    int orgKeep;       // 归组后子目录名：1=保留原名（作者 漫画名） 0=只留漫画名
     int viewMode;      // 0 单栏 1 三栏
     int treeW, thumbW;
     bool treeWUser, thumbWUser;    // 宽度是否由用户手拖过（拖过的就不再随字号重算）
@@ -1986,13 +1988,30 @@ static int CountSubDirs(const std::wstring& dir) {
 }
 
 // ---------------------------------------------------------------- 「作者 漫画名」识别
-// 文件夹名用「作者 空格 漫画名」命名时，谈出作者当分组节点用；不像作者的返回空
+// 分隔符可配置（空格 / 下划线 / 竖线），取最靠左的那个；返回位置，同时带回实际字符
+static size_t SepPosOf(const std::wstring& name, wchar_t* outSep) {
+    size_t best = std::wstring::npos;
+    wchar_t bs = 0;
+    const wchar_t cand[] = { L' ', L'_', L'|' };
+    for (int i = 0; i < 3; i++) {
+        if (!(g.orgSep & (1 << i))) continue;
+        size_t k = name.find(cand[i]);
+        if (k != std::wstring::npos && (best == std::wstring::npos || k < best)) { best = k; bs = cand[i]; }
+    }
+    if (outSep) *outSep = bs;
+    return best;
+}
+
+// 文件夹名形如「作者<分隔符>漫画名」时取出作者；不像的返回空
 static std::wstring AuthorOf(const std::wstring& name) {
-    size_t k = name.find(L' ');
+    wchar_t sep = 0;
+    size_t k = SepPosOf(name, &sep);
     if (k == std::wstring::npos || k == 0) return L"";
-    if (k + 1 >= name.size()) return L"";
     std::wstring a = name.substr(0, k);
-    if (a.size() < 2 || a.size() > 24) return L"";
+    while (!a.empty() && (a[a.size() - 1] == L' ')) a.erase(a.size() - 1);
+    std::wstring t = name.substr(k + 1);
+    while (!t.empty() && t[0] == L' ') t.erase(0, 1);
+    if (t.empty() || a.empty() || a.size() > 24) return L"";
     std::wstring l;
     for (size_t i = 0; i < a.size(); i++) l.push_back((wchar_t)towlower((wint_t)a[i]));
     // 「Vol 01」「第 12 话」这类序列词不能当作者
@@ -2001,22 +2020,39 @@ static std::wstring AuthorOf(const std::wstring& name) {
                                     L"第", L"卷", L"话", L"册", L"集", L"篇", L"章", L"部", L"册子" };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
         if (l == bad[i]) return L"";
-    bool hasWord = false;
+    bool hasWord = false, allDigit = true;
     for (size_t i = 0; i < a.size(); i++) {
         if (iswalpha(a[i]) || a[i] >= 0x2E80) hasWord = true;
-        if (hasWord) break;
+        if (!iswdigit(a[i])) allDigit = false;
     }
-    if (!hasWord) return L"";
+    // 作者名允许纯数字（如「07 某漫画」），但至少 2 位，避免把「1 册」之类当作者
+    if (!hasWord && !(allDigit && a.size() >= 2)) return L"";
     return a;
 }
 
-// 「作者 漫画名」去掉作者前缀后的后半段
+// 分隔符之后的漫画名
 static std::wstring TitleOf(const std::wstring& name) {
-    size_t k = name.find(L' ');
+    wchar_t sep = 0;
+    size_t k = SepPosOf(name, &sep);
     if (k == std::wstring::npos) return name;
-    size_t b = name.find_first_not_of(L' ', k);
-    if (b == std::wstring::npos) return name;
+    size_t b = k + 1;
+    while (b < name.size() && name[b] == L' ') b++;
+    if (b >= name.size()) return name;
     return name.substr(b);
+}
+
+// 子目录/文件名里不能出现的字符，统一换成空格
+static std::wstring SafeName(const std::wstring& s) {
+    std::wstring o;
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        if (c == L'|' || c == L'/' || c == L'\\' || c == L':' || c == L'*' || c == L'?' || c == L'"' ||
+            c == L'<' || c == L'>') o.push_back(L' ');
+        else o.push_back(c);
+    }
+    while (!o.empty() && o[o.size() - 1] == L' ') o.erase(o.size() - 1);
+    while (!o.empty() && o[0] == L' ') o.erase(0, 1);
+    return o;
 }
 
 // 目录里的压缩包（zip/cbz/7z/rar/cbr），要在左侧树里当文件节点列出来
@@ -2742,6 +2778,8 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", g.zoomPct); WritePrivateProfileStringW(L"app", L"zoom", b, f.c_str());
     swprintf(b, 64, L"%d", g.treeW); WritePrivateProfileStringW(L"app", L"treew", b, f.c_str());
     swprintf(b, 64, L"%d", g.thumbW); WritePrivateProfileStringW(L"app", L"thumbw", b, f.c_str());
+    swprintf(b, 64, L"%d", g.orgSep); WritePrivateProfileStringW(L"app", L"orgsep", b, f.c_str());
+    swprintf(b, 64, L"%d", g.orgKeep); WritePrivateProfileStringW(L"app", L"orgkeep", b, f.c_str());
 }
 
 static int IniInt(const wchar_t* sec, const wchar_t* key, int def) {
@@ -2767,6 +2805,10 @@ static void LoadConfig() {
     g.posPage = IniInt(L"app", L"pos", 0);
     g.continueNext = IniInt(L"app", L"cont", 1) != 0;
     g.zoomPct = IniInt(L"app", L"zoom", 100);
+    g.orgSep = IniInt(L"app", L"orgsep", 7);      // 默认：空格 / 下划线 / 竖线 都识别
+    g.orgKeep = IniInt(L"app", L"orgkeep", 1);    // 默认：组内保留原名「作者 漫画名」
+    if (g.orgSep < 1 || g.orgSep > 7) g.orgSep = 7;
+    if (g.orgKeep != 0 && g.orgKeep != 1) g.orgKeep = 1;
     if (g.mode != 0 && g.mode != 1) g.mode = 0;
     if (g.viewMode != 0 && g.viewMode != 1) g.viewMode = 0;
     if (g.batch != 5 && g.batch != 10 && g.batch != 20) g.batch = 10;
@@ -2822,8 +2864,116 @@ enum {
     IDM_B5, IDM_B10, IDM_B20, IDM_EXIF, IDM_F1, IDM_F2, IDM_F3, IDM_F4,
     IDM_3PANE, IDM_NEXT, IDM_PREV, IDM_EXIT,
     IDM_ROT_L, IDM_ROT_R, IDM_ROT_RESET, IDM_REFRESH, IDM_CONT, IDM_ZOOM_RESET,
-    IDM_ROT_ALL0, IDM_FULLMENU, IDM_ORGANIZE
+    IDM_ROT_ALL0, IDM_FULLMENU, IDM_ORGANIZE, IDM_ORGSET
 };
+
+// 按作者整理的命名/分隔规则设置框（自绘小窗口，无资源依赖）
+struct OrgCfg { HWND cbSpace, cbUnder, cbPipe, cbKeepAll, cbKeepTitle; };
+
+static LRESULT CALLBACK OrgCfgProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == WM_CREATE) {
+        CREATESTRUCTW* cs = (CREATESTRUCTW*)l;
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
+        return 0;
+    }
+    if (msg == WM_COMMAND) {
+        OrgCfg* c = (OrgCfg*)GetWindowLongPtrW(h, GWLP_USERDATA);
+        int id = LOWORD(w);
+        if (id == IDOK) {
+            int sep = 0;
+            if (c && SendMessageW(c->cbSpace, BM_GETCHECK, 0, 0) == BST_CHECKED) sep |= 1;
+            if (c && SendMessageW(c->cbUnder, BM_GETCHECK, 0, 0) == BST_CHECKED) sep |= 2;
+            if (c && SendMessageW(c->cbPipe, BM_GETCHECK, 0, 0) == BST_CHECKED) sep |= 4;
+            if (!sep) {
+                MessageBoxW(h, L"至少选一个分隔符。", L"归类设置", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            g.orgSep = sep;
+            g.orgKeep = (c && SendMessageW(c->cbKeepAll, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+            SaveConfig();
+            BuildTree();
+            if (g.hwnd) { UpdateScrollBar(); InvalidateRect(g.hwnd, nullptr, FALSE); }
+            LogL(L"orgset sep=" + std::to_wstring(g.orgSep) + L" keep=" + std::to_wstring(g.orgKeep));
+            DestroyWindow(h);
+            return 0;
+        }
+        if (id == IDCANCEL) { DestroyWindow(h); return 0; }
+        return 0;
+    }
+    if (msg == WM_CLOSE) { DestroyWindow(h); return 0; }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+static void OrgCfgBox(HWND owner) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = OrgCfgProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"ViewerOrgCfg";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    int u = g.uiPx > 0 ? g.uiPx : 16;
+    int W = MulDiv(430, u, 16), H = MulDiv(320, u, 16);
+    RECT orc;
+    GetWindowRect(owner, &orc);
+    int x = orc.left + ((orc.right - orc.left) - W) / 2, y = orc.top + ((orc.bottom - orc.top) - H) / 2;
+
+    OrgCfg c = {};
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ViewerOrgCfg", L"归类模式设置", WS_POPUP | WS_CAPTION | WS_SYSMENU,
+                             x, y, W, H, owner, nullptr, GetModuleHandleW(nullptr), &c);
+    if (!h) return;
+    HFONT f = g.fontUI ? g.fontUI : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+    HDC hdc = GetDC(h);
+    SelectObject(hdc, f);
+    int txtH = MulDiv(18, u, 16);
+    ReleaseDC(h, hdc);
+
+    int px = MulDiv(18, u, 16), py = MulDiv(14, u, 16);
+    int lh = MulDiv(26, u, 16);
+#define MKSTATIC(text, xx, yy, ww, hh) CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE, xx, yy, ww, hh, h, nullptr, GetModuleHandleW(nullptr), nullptr)
+#define MKBUTTON(text, id, xx, yy, ww, hh, st) CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | (st), xx, yy, ww, hh, h, (HMENU)(UINT_PTR)(id), GetModuleHandleW(nullptr), nullptr)
+    HWND s1 = MKSTATIC(L"识别分隔符（可多选，取最靠左的那个）：", px, py, W - 2 * px, txtH);
+    int y2 = py + lh;
+    c.cbSpace = MKBUTTON(L"空格   作者 漫画名", 0, px + MulDiv(6, u, 16), y2, MulDiv(200, u, 16), txtH + 6, BS_AUTOCHECKBOX);
+    y2 += lh + 2;
+    c.cbUnder = MKBUTTON(L"下划线  作者_漫画名", 0, px + MulDiv(6, u, 16), y2, MulDiv(200, u, 16), txtH + 6, BS_AUTOCHECKBOX);
+    y2 += lh + 2;
+    c.cbPipe = MKBUTTON(L"竖线    作者|漫画名", 0, px + MulDiv(6, u, 16), y2, MulDiv(200, u, 16), txtH + 6, BS_AUTOCHECKBOX);
+    y2 += lh + MulDiv(14, u, 16);
+    HWND s2 = MKSTATIC(L"归到作者目录后，作品文件夹叫什么：", px, y2, W - 2 * px, txtH);
+    y2 += lh;
+    c.cbKeepAll = MKBUTTON(L"保留原名  青山刚昌\\青山刚昌 柯南", 0, px + MulDiv(6, u, 16), y2, MulDiv(330, u, 16), txtH + 6, BS_AUTORADIOBUTTON | WS_GROUP);
+    y2 += lh + 2;
+    c.cbKeepTitle = MKBUTTON(L"只留漫画名 青山刚昌\\柯南", 0, px + MulDiv(6, u, 16), y2, MulDiv(330, u, 16), txtH + 6, BS_AUTORADIOBUTTON);
+    y2 += lh + MulDiv(12, u, 16);
+    HWND s3 = MKSTATIC(L"示例：青山刚昌_柯南 或 青山刚昌|柯南  →  青山刚昌\\青山刚昌_柯南\n"
+                       L"      竖线等 Windows 不允许的字符在落盘时会替换成空格。", px, y2, W - 2 * px, txtH * 2 + 4);
+    int btnY = H - MulDiv(52, u, 16);
+    MKBUTTON(L"确定", IDOK, W - MulDiv(190, u, 16), btnY, MulDiv(80, u, 16), MulDiv(26, u, 16), BS_DEFPUSHBUTTON);
+    MKBUTTON(L"取消", IDCANCEL, W - MulDiv(100, u, 16), btnY, MulDiv(80, u, 16), MulDiv(26, u, 16), BS_PUSHBUTTON);
+#undef MKSTATIC
+#undef MKBUTTON
+    for (HWND w2 = GetWindow(h, GW_CHILD); w2; w2 = GetWindow(w2, GW_HWNDNEXT)) SendMessageW(w2, WM_SETFONT, (WPARAM)f, 1);
+    if (g.orgSep & 1) SendMessageW(c.cbSpace, BM_SETCHECK, BST_CHECKED, 0);
+    if (g.orgSep & 2) SendMessageW(c.cbUnder, BM_SETCHECK, BST_CHECKED, 0);
+    if (g.orgSep & 4) SendMessageW(c.cbPipe, BM_SETCHECK, BST_CHECKED, 0);
+    SendMessageW(g.orgKeep ? c.cbKeepAll : c.cbKeepTitle, BM_SETCHECK, BST_CHECKED, 0);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(h, SW_SHOW);
+    SetForegroundWindow(h);
+    MSG m2;
+    while (IsWindow(h) && GetMessageW(&m2, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(h, &m2)) { TranslateMessage(&m2); DispatchMessageW(&m2); }
+    }
+    if (IsWindow(h)) DestroyWindow(h);
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+}
 
 // 按作者整理：把「作者 漫画名」的文件夹移动到 <当前目录>\<作者>\<漫画名>
 static void OrganizeByAuthor(HWND hwnd) {
@@ -2865,7 +3015,8 @@ static void OrganizeByAuthor(HWND hwnd) {
         if (shownGroups++ >= 40) { plan += L"…（只显示前 40 组）\n"; break; }
         plan += L"【" + it->first + L"】\n";
         for (size_t k = 0; k < it->second.size() && k < 12; k++) {
-            plan += L"    " + subs[it->second[k]] + L"  →  " + it->first + L"\\" + TitleOf(subs[it->second[k]]) + L"\n";
+            plan += L"    " + subs[it->second[k]] + L"  →  " + it->first + L"\\" +
+                    SafeName(g.orgKeep ? subs[it->second[k]] : TitleOf(subs[it->second[k]])) + L"\n";
         }
         if (it->second.size() > 12)
             plan += L"    …共 " + std::to_wstring(it->second.size()) + L" 个\n";
@@ -2883,7 +3034,10 @@ static void OrganizeByAuthor(HWND hwnd) {
         for (size_t k = 0; k < it->second.size(); k++) {
             const std::wstring& nm = subs[it->second[k]];
             std::wstring oldP = Join(dir, nm.c_str());
-            std::wstring newP = Join(adir, TitleOf(nm).c_str());
+            std::wstring base = g.orgKeep ? nm : TitleOf(nm);
+            base = SafeName(base);
+            if (base.empty()) { errN++; if (errN <= 8) errs += L"名字不合法：" + nm + L"\n"; continue; }
+            std::wstring newP = Join(adir, base.c_str());
             if (GetFileAttributesW(newP.c_str()) != INVALID_FILE_ATTRIBUTES) {
                 errN++;
                 if (errN <= 8) errs += L"目标已存在：" + it->first + L"\\" + TitleOf(nm) + L"\n";
@@ -2925,7 +3079,8 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subR, L"旋转");
 
     AppendMenuW(m, MF_STRING, IDM_REFRESH, L"刷新（重扫当前目录 / 压缩包）");
-    AppendMenuW(m, MF_STRING, IDM_ORGANIZE, L"按作者整理…（「作者 漫画名」→ 作者\\漫画名）");
+    AppendMenuW(m, MF_STRING, IDM_ORGANIZE, L"按作者整理…（「作者 漫画名」→ 作者\\原名）");
+    AppendMenuW(m, MF_STRING, IDM_ORGSET, L"归类模式设置…（分隔符 / 组内命名）");
     AppendMenuW(m, MF_STRING | (g.continueNext ? MF_CHECKED : 0), IDM_CONT, L"读完自动接下本");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_ZOOM_IN, L"放大");
@@ -3580,6 +3735,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_FULLMENU: ShowMenu(hwnd); return 0;
         case IDM_REFRESH: RefreshCurrent(); return 0;
         case IDM_ORGANIZE: OrganizeByAuthor(hwnd); return 0;
+        case IDM_ORGSET: OrgCfgBox(hwnd); return 0;
         case IDM_CONT: g.continueNext = !g.continueNext; return 0;
         case IDM_ZOOM_RESET: {
             g.zoomPct = 100;
