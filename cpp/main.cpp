@@ -433,6 +433,7 @@ struct App {
 
     int orgSep;        // 归类分隔符位掩码：1=空格 2=下划线 4=竖线
     int orgKeep;       // 归组后子目录名：1=保留原名（作者 漫画名） 0=只留漫画名
+    int pageGap;       // 页与页之间的间距（像素，0 = 紧贴）
     int viewMode;      // 0 单栏 1 三栏
     int treeW, thumbW;
     bool treeWUser, thumbWUser;    // 宽度是否由用户手拖过（拖过的就不再随字号重算）
@@ -487,6 +488,7 @@ struct App {
 
     App() : hwnd(nullptr), totalH(0), scroll(0), clientW(0), clientH(0), statusH(26),
             fontLevel(2), batch(10), autoExif(false), mode(0), fixedW(1400),
+            orgSep(7), orgKeep(1), pageGap(8),
             viewMode(0), treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
             dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), selIndex(-1),
             treeScroll(0), thumbScroll(0),
@@ -1031,7 +1033,10 @@ static void FreePageBands(Page& p) {
 static void LayoutPages() {
     int areaW = AreaW();
     if (areaW < 40) areaW = 40;
-    int y = 0;
+    int gp = g.pageGap;
+    if (gp < 0) gp = 0;
+    if (gp > 60) gp = 60;
+    int y = gp;                       // 顶部同样留 gp，0 时第一张紧贴窗口上沿
     for (size_t i = 0; i < g.pages.size(); i++) {
         Page& p = g.pages[i];
         int ew = p.effW();
@@ -1042,7 +1047,7 @@ static void LayoutPages() {
         if (g.mode == 2) dw = (int)((long long)ew * g.zoomPct / 100);
         else if (g.mode == 1) dw = g.fixedW;
         else {
-            dw = areaW - 16;
+            dw = areaW - 2 * gp;      // 左右各留 gp，0 时图片满宽
             if (dw > ew) dw = ew;
         }
         if (dw < 16) dw = 16;
@@ -1066,9 +1071,9 @@ static void LayoutPages() {
             }
             lk.unlock();
         }
-        y += dh + 8;
+        y += dh + gp;
     }
-    g.totalH = y + 8;
+    g.totalH = y > 0 ? y : gp;
 }
 
 static int MaxScroll() {
@@ -2986,6 +2991,7 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", g.thumbW); WritePrivateProfileStringW(L"app", L"thumbw", b, f.c_str());
     swprintf(b, 64, L"%d", g.orgSep); WritePrivateProfileStringW(L"app", L"orgsep", b, f.c_str());
     swprintf(b, 64, L"%d", g.orgKeep); WritePrivateProfileStringW(L"app", L"orgkeep", b, f.c_str());
+    swprintf(b, 64, L"%d", g.pageGap); WritePrivateProfileStringW(L"app", L"gap", b, f.c_str());
 }
 
 static int IniInt(const wchar_t* sec, const wchar_t* key, int def) {
@@ -3013,8 +3019,11 @@ static void LoadConfig() {
     g.zoomPct = IniInt(L"app", L"zoom", 100);
     g.orgSep = IniInt(L"app", L"orgsep", 7);      // 默认：空格 / 下划线 / 竖线 都识别
     g.orgKeep = IniInt(L"app", L"orgkeep", 1);    // 默认：组内保留原名「作者 漫画名」
+    g.pageGap = IniInt(L"app", L"gap", 8);        // 页间距，0 = 图与图紧贴
     if (g.orgSep < 1 || g.orgSep > 7) g.orgSep = 7;
     if (g.orgKeep != 0 && g.orgKeep != 1) g.orgKeep = 1;
+    if (g.pageGap < 0) g.pageGap = 0;
+    if (g.pageGap > 60) g.pageGap = 60;
     if (g.mode != 0 && g.mode != 1) g.mode = 0;
     if (g.viewMode != 0 && g.viewMode != 1) g.viewMode = 0;
     if (g.batch != 5 && g.batch != 10 && g.batch != 20) g.batch = 10;
@@ -3070,7 +3079,8 @@ enum {
     IDM_B5, IDM_B10, IDM_B20, IDM_EXIF, IDM_F1, IDM_F2, IDM_F3, IDM_F4,
     IDM_3PANE, IDM_NEXT, IDM_PREV, IDM_EXIT,
     IDM_ROT_L, IDM_ROT_R, IDM_ROT_RESET, IDM_REFRESH, IDM_CONT, IDM_ZOOM_RESET,
-    IDM_ROT_ALL0, IDM_FULLMENU, IDM_ORGANIZE, IDM_ORGSET
+    IDM_ROT_ALL0, IDM_FULLMENU, IDM_ORGANIZE, IDM_ORGSET,
+    IDM_GAP0, IDM_GAP4, IDM_GAP8, IDM_GAP16, IDM_GAP24
 };
 
 // 按作者整理的命名/分隔规则设置框（自绘小窗口，无资源依赖）
@@ -3300,6 +3310,14 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(subB, MF_STRING | (g.batch == 10 ? MF_CHECKED : 0), IDM_B10, L"10 张");
     AppendMenuW(subB, MF_STRING | (g.batch == 20 ? MF_CHECKED : 0), IDM_B20, L"20 张");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subB, L"预读张数");
+
+    HMENU subG = CreatePopupMenu();
+    AppendMenuW(subG, MF_STRING | (g.pageGap == 0 ? MF_CHECKED : 0), IDM_GAP0, L"紧贴（0 像素）");
+    AppendMenuW(subG, MF_STRING | (g.pageGap == 4 ? MF_CHECKED : 0), IDM_GAP4, L"小（4 像素）");
+    AppendMenuW(subG, MF_STRING | (g.pageGap == 8 ? MF_CHECKED : 0), IDM_GAP8, L"标准（8 像素）");
+    AppendMenuW(subG, MF_STRING | (g.pageGap == 16 ? MF_CHECKED : 0), IDM_GAP16, L"大（16 像素）");
+    AppendMenuW(subG, MF_STRING | (g.pageGap == 24 ? MF_CHECKED : 0), IDM_GAP24, L"很大（24 像素）");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subG, L"图间距");
 
     AppendMenuW(m, MF_STRING | (g.autoExif ? MF_CHECKED : 0), IDM_EXIF, L"自动纠正方向（EXIF）");
 
@@ -3952,6 +3970,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_ORGANIZE: OrganizeByAuthor(hwnd); return 0;
         case IDM_ORGSET: OrgCfgBox(hwnd); return 0;
         case IDM_CONT: g.continueNext = !g.continueNext; return 0;
+        case IDM_GAP0:
+        case IDM_GAP4:
+        case IDM_GAP8:
+        case IDM_GAP16:
+        case IDM_GAP24: {
+            int np = (id == IDM_GAP0) ? 0 : (id == IDM_GAP4) ? 4 : (id == IDM_GAP8) ? 8
+                     : (id == IDM_GAP16) ? 16 : 24;
+            if (np != g.pageGap) {
+                g.pageGap = np;
+                DropDecoded();          // 带宽变了要重排重解码
+                RelayoutAndRedraw();
+                SaveConfig();
+            }
+            return 0;
+        }
         case IDM_ZOOM_RESET: {
             g.zoomPct = 100;
             g.mode = 0;
