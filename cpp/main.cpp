@@ -19,6 +19,7 @@
 #include <deque>
 #include <set>
 #include <mutex>
+#include <atomic>
 #include <condition_variable>
 #include <thread>
 #include <algorithm>
@@ -28,6 +29,7 @@
 #include "third_party/miniz.h"
 #include <webp/decode.h>
 #include <webp/demux.h>
+#include <webp/encode.h>
 
 // ---------------------------------------------------------------- 小工具
 template <class T> struct Com {
@@ -65,6 +67,18 @@ static void LogL(const std::wstring& s) {
     _wfopen_s(&fp, p.c_str(), L"a, ccs=UTF-8");
     if (!fp) return;
     fwprintf(fp, L"%ls\n", s.c_str());
+    fclose(fp);
+}
+
+// 卡顿打点：任何一段同步操作超过 600ms 就往 exe 目录 stall.log 记一行（不受 READER_LOG 开关影响）。
+// 只在真卡的时候写，平时一条不写，方便用户报「又卡了」时能直接定位是哪一段。
+static void PerfMark(const char* tag, DWORD t0, DWORD limit = 600) {
+    DWORD ms = GetTickCount() - t0;
+    if (ms < limit) return;
+    FILE* fp = nullptr;
+    _wfopen_s(&fp, Join(ExeDir(), L"stall.log").c_str(), L"a, ccs=UTF-8");
+    if (!fp) return;
+    fwprintf(fp, L"[%lu ms] %hs\n", ms, tag);
     fclose(fp);
 }
 
@@ -196,6 +210,12 @@ struct Dib {
         o.hbm = nullptr; o.bits = nullptr; o.w = o.h = 0;
         return *this;
     }
+    void TakeFrom(Dib& o) {
+        if (this == &o) return;
+        Free();
+        hbm = o.hbm; bits = o.bits; w = o.w; h = o.h;
+        o.hbm = nullptr; o.bits = nullptr; o.w = o.h = 0;
+    }
 };
 
 static Dib MakeDib(int w, int h) {
@@ -229,12 +249,10 @@ static unsigned long long HashOf(const std::wstring& s) {
     return h;
 }
 
-static std::wstring ThumbCachePath(const std::wstring& key) {
+static std::wstring ThumbCacheLegacyPath(unsigned long long h) {   // 旧版：thumbcache\ 单目录 bmp
     wchar_t b[64];
-    swprintf(b, 64, L"%016llx.bmp", HashOf(key));
-    std::wstring dir = Join(ExeDir(), L"thumbcache");
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return Join(dir, b);
+    swprintf(b, 64, L"%016llx.bmp", h);
+    return Join(Join(ExeDir(), L"thumbcache"), b);
 }
 
 // 写 32bpp 自顶向下 BMP（用负高度标记）
@@ -291,6 +309,136 @@ static bool LoadBmp32(const std::wstring& path, Dib& out) {
     out = d;
     return true;
 }
+
+// ---------------------------------------------------------------- 缩略图数据库
+// 旧缓存是 thumbcache\ 下几千个 bmp，几千个文件夹时目录节点太多、每次都要 fopen/stat。
+// 这里改成追加式单文件库：thumbdb.dat 存像素块，thumbdb.idx 每行一条 (hash 偏移 字节数)，
+// 启动时一次性读进内存 map，命中直接 seek 读，未命中再解码。旧 bmp 命中一次就顺带迁进来。
+struct ThumbDb {
+    std::mutex m;
+    bool loaded;
+    std::wstring dat, idx;
+    std::map<unsigned long long, std::pair<long long, int>> at;   // hash -> (偏移, 像素字节数)
+    ThumbDb() : loaded(false) {}
+};
+static ThumbDb& TDB() {
+    static ThumbDb db;
+    return db;
+}
+
+static void ThumbDbEnsure(ThumbDb& db) {
+    if (db.loaded) return;
+    db.loaded = true;
+    // 换新版库文件名：老库里 "ab" 模式取的 ftell 永远是 0，所有条目都指向第一块像素，
+    // 命中就会把第一张的缩略图挂到别的页上去（串图）。老库不再读取，留给系统回收。
+    db.dat = Join(ExeDir(), L"thumbdb2.dat");
+    db.idx = Join(ExeDir(), L"thumbdb2.idx");
+    FILE* f = _wfopen(db.idx.c_str(), L"rb");
+    if (!f) return;
+    char line[128];
+    bool first = true;
+    while (fgets(line, sizeof(line), f)) {
+        if (first) {
+            first = false;
+            if (strncmp(line, "V2", 2) != 0) break;   // 没有版本头 → 索引不可信，整库不用
+            continue;
+        }
+        unsigned long long h = 0;
+        long long off = 0;
+        int n = 0;
+        if (sscanf(line, "%llx %lld %d", &h, &off, &n) == 3 && n > 0)
+            db.at[h] = std::make_pair(off, n);
+    }
+    fclose(f);
+}
+
+static bool ThumbDbGet(unsigned long long h, Dib& out) {
+    ThumbDb& db = TDB();
+    std::unique_lock<std::mutex> lk(db.m);
+    ThumbDbEnsure(db);
+    std::map<unsigned long long, std::pair<long long, int>>::iterator it = db.at.find(h);
+    if (it == db.at.end()) return false;
+    long long off = it->second.first;
+    int bytes = it->second.second;
+    FILE* f = _wfopen(db.dat.c_str(), L"rb");
+    if (!f) return false;
+    bool ok = false;
+    int hdr[2] = { 0, 0 };
+    if (_fseeki64(f, off, SEEK_SET) == 0 && fread(hdr, 8, 1, f) == 1) {
+        int w = hdr[0], hh = hdr[1];
+        if (w > 0 && hh > 0 && w <= 4096 && hh <= 4096 &&
+            (int)((size_t)w * (size_t)hh * 4) == bytes) {
+            Dib d = MakeDib(w, hh);
+            if (d.hbm && fread(d.bits, 1, (size_t)bytes, f) == (size_t)bytes) {
+                out = d;
+                ok = true;
+            }
+        }
+    }
+    fclose(f);
+    return ok;
+}
+
+static void ThumbDbPut(unsigned long long h, Dib& d) {
+    if (!d.hbm || !d.bits || d.w <= 0 || d.h <= 0) return;
+    ThumbDb& db = TDB();
+    std::unique_lock<std::mutex> lk(db.m);
+    ThumbDbEnsure(db);
+    if (db.at.count(h)) return;
+    if (db.dat.empty()) return;
+    // 库太大就别再长了，直接清空重建（缩略图缓存本来可再生）
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExW(db.dat.c_str(), GetFileExInfoStandard, &fa)) {
+        unsigned long long sz = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        if (sz > 160ULL * 1024 * 1024) {
+            DeleteFileW(db.dat.c_str());
+            DeleteFileW(db.idx.c_str());
+            db.at.clear();
+        }
+    }
+    FILE* f = _wfopen(db.dat.c_str(), L"ab");
+    if (!f) return;
+    // 追加模式打开时 CRT 的文件位置还在 0，不先 seek 到末尾就算错偏移，整库会互相覆盖
+    _fseeki64(f, 0, SEEK_END);
+    long long off = (long long)_ftelli64(f);
+    if (off < 0) off = 0;
+    int hdr[2] = { d.w, d.h };
+    size_t bytes = (size_t)d.w * (size_t)d.h * 4;
+    bool ok = fwrite(hdr, 8, 1, f) == 1 && fwrite(d.bits, 1, bytes, f) == bytes;
+    fclose(f);
+    if (!ok) return;
+    db.at[h] = std::make_pair(off, (int)bytes);
+    FILE* fi = _wfopen(db.idx.c_str(), L"ab");
+    if (fi) {
+        _fseeki64(fi, 0, SEEK_END);
+        long long isz = (long long)_ftelli64(fi);
+        if (isz <= 0) fputs("V2\n", fi);          // 空索引先写版本头，老格式的索引一律不认
+        fprintf(fi, "%016llx %lld %d\n", h, off, (int)bytes);
+        fclose(fi);
+    }
+}
+
+// 原图被改写（批量旋转 / 翻转覆盖原文件）后，缩略图库里的旧像素不能再信：整库清掉重生成
+static void ClearThumbDb() {
+    ThumbDb& db = TDB();
+    std::unique_lock<std::mutex> lk(db.m);
+    ThumbDbEnsure(db);
+    db.at.clear();
+    DeleteFileW(db.dat.c_str());
+    DeleteFileW(db.idx.c_str());
+}
+
+static bool ThumbLoad(unsigned long long h, Dib& out) {
+    if (ThumbDbGet(h, out)) return true;
+    Dib c;                                   // 旧 bmp 缓存：命中就导入新库
+    if (LoadBmp32(ThumbCacheLegacyPath(h), c)) {
+        ThumbDbPut(h, c);
+        out = c;
+        return true;
+    }
+    return false;
+}
+static void ThumbSave(unsigned long long h, Dib& d) { ThumbDbPut(h, d); }
 
 // ---------------------------------------------------------------- 数据
 // 一本“书”的来源：普通目录、内置 zip/cbz、或 7z/rar 解压出来的目录
@@ -434,12 +582,15 @@ struct App {
     int orgSep;        // 归类分隔符位掩码：1=空格 2=下划线 4=竖线
     int orgKeep;       // 归组后子目录名：1=保留原名（作者 漫画名） 0=只留漫画名
     int pageGap;       // 页与页之间的间距（像素，0 = 紧贴）
+    int sortMode;      // 排序：0 名字升 1 名字降 2 修改时间升 3 修改时间降
     int viewMode;      // 0 单栏 1 三栏
     int treeW, thumbW;
     bool treeWUser, thumbWUser;    // 宽度是否由用户手拖过（拖过的就不再随字号重算）
     int dragSplit;                 // 正在拖的分隔条：0 无 1 树/缩略图之间 2 缩略图/正图之间
     int dragX0, dragTree0, dragThumb0;
     int selIndex;                  // 手动选中的页（右键/点击缩略图），旋转作用在它上面
+    std::vector<unsigned char> multi;   // 缩略图多选标记（长度跟 pages 一致，1 = 选中）
+    int multiAnchor;               // Shift 连选的起点
 
     std::vector<TreeNode> nodes;
     std::set<std::wstring> expanded;
@@ -468,7 +619,11 @@ struct App {
     std::vector<ZipArc*> zips;     // 所有打开过的 zip/cbz（连读时要多个并存）
     std::vector<Source> sources;   // 当前播放列表：当前书 + 连读追加的下一本
     int curSrc;
-    bool continueNext;             // 连读下一本
+    bool continueNext;             // 漫画模式：读完这本书自动接下一个文件夹（/压缩包）
+    bool showHidden;               // 连隐藏文件、隐藏文件夹一起列出来
+    bool rememberLast;             // 启动时沿用上次的目录和窗口大小；关掉则每次都用默认目录 + 右侧 1/5 窗口
+    std::wstring startDir;         // 「默认目录」；空 = 用系统文档目录
+    int thumbFit;                  // 缩略图显示方式：0 适应窗口 1 保持原图比例 2 保持窗口宽度 3 保持最佳宽高比
     bool appending;                // 正在追加，防重入
     int zoomPct;                   // mode==2 时的缩放百分比 40..400
     int posPage;                   // 上次读到的页
@@ -486,16 +641,35 @@ struct App {
     bool feedDone = true;
     bool feedBusy = false;                 // 防重入
 
+    // 全屏 / 幻灯片 / 拖动 / 放大镜
+    bool fullscreen = false;
+    DWORD preStyle = 0;
+    RECT preRect = { 0, 0, 0, 0 };
+    int preViewMode = 0;                   // 进全屏前的三栏/单栏状态，退出时还原
+    bool slideshow = false;
+    int slideMs = 3000;                    // 幻灯片间隔（毫秒）
+    bool magnifyOn = false;                // 放大镜开关
+    int magZoom = 20;                      // 放大镜倍数 ×10（15=1.5 倍，20=2 倍，60=6 倍）
+    int totalImgs = 0;                     // 当前来源的图片总数（用来提示「共 N 张，先显示前 M 张」）
+    int visThumbFirst = 0;                 // 缩略图当前可见区间（滚出这个区间的解码任务直接丢弃）
+    int visThumbLast = 0;
+    int visPageFirst = 0;                  // 正图当前可见区间（滚动后过期的整页任务直接丢弃）
+    int visPageLast = 0;
+    int dragPage = 0;                      // 正在按住页面拖动滚动
+    int dragY0 = 0, dragScroll0 = 0;
+    bool dragMoved = false;
+    int magX = -1, magY = -1;              // 最近一次鼠标在正图区的客户区坐标（放大镜用它，避免 DPI 缩放换算错位）
+
     App() : hwnd(nullptr), totalH(0), scroll(0), clientW(0), clientH(0), statusH(26),
             fontLevel(2), batch(10), autoExif(false), mode(0), fixedW(1400),
             orgSep(7), orgKeep(1), pageGap(8),
             viewMode(0), treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
-            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), selIndex(-1),
+            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), selIndex(-1), multiAnchor(-1),
             treeScroll(0), thumbScroll(0),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
             stHint(L"滚轮连续看图 · 双击切三栏 · 右键出菜单 · 拖图片/压缩包进来直接打开"),
-            curSrc(0), continueNext(true), appending(false), zoomPct(100), posPage(0),
+            curSrc(0), continueNext(false), showHidden(false), rememberLast(false), appending(false), zoomPct(100), posPage(0),
             pendingRestore(true) {}
 };
 
@@ -565,6 +739,60 @@ static void DrawDib(HDC dc, int x, int y, int w, int h, const Dib& d) {
     DrawDibSoft(x, y, w, h, d);
 }
 
+// 用「中心裁切 + 等比铺满」把整张位图填进 w×h 框里：比例不变，只是把两边多余的裁掉。
+// 缩略图里特别宽扁/竖长的图按比例整张塞进小格子会细成一根线，这时用它铺满格子。
+static void DrawDibCrop(HDC dc, int x, int y, int w, int h, const Dib& d) {
+    if (!d.hbm || !d.bits || d.w <= 0 || d.h <= 0 || w <= 0 || h <= 0) return;
+    int sw = d.w, sh = d.h;
+    double k = (double)d.w / (double)d.h;
+    double box = (double)w / (double)h;
+    if (k > box) { sw = (int)((double)d.h * box); if (sw < 1) sw = 1; }
+    else if (k < box) { sh = (int)((double)d.w / box); if (sh < 1) sh = 1; }
+    int sx = (d.w - sw) / 2, sy = (d.h - sh) / 2;
+    if (sx < 0) sx = 0;
+    if (sy < 0) sy = 0;
+    if (sx + sw > d.w) sw = d.w - sx;
+    if (sy + sh > d.h) sh = d.h - sy;
+    HDC mem = CreateCompatibleDC(dc);
+    if (!mem) return;
+    HBITMAP ob = (HBITMAP)SelectObject(mem, d.hbm);
+    if (ob) {
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        StretchBlt(dc, x, y, w, h, mem, sx, sy, sw, sh, SRCCOPY);
+        SelectObject(mem, ob);
+    }
+    DeleteDC(mem);
+}
+
+// 宽铺满：宽度一定占满 w，高度按原比例算；比 w×h 更高的图上下居中裁掉，更扁的就垂直居中留白。
+// 无论哪种，缩放比例都是 w/原图宽，不会变形（ACDSee 的「保持窗口宽度」）。
+static void DrawDibFillWidth(HDC dc, int x, int y, int w, int h, const Dib& d) {
+    if (!d.hbm || !d.bits || d.w <= 0 || d.h <= 0 || w <= 0 || h <= 0) return;
+    int dhDraw = (int)((double)w * (double)d.h / (double)d.w + 0.5);
+    if (dhDraw < 1) dhDraw = 1;
+    HDC mem = CreateCompatibleDC(dc);
+    if (!mem) return;
+    HBITMAP ob = (HBITMAP)SelectObject(mem, d.hbm);
+    if (ob) {
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        if (dhDraw <= h) {
+            StretchBlt(dc, x, y + (h - dhDraw) / 2, w, dhDraw, mem, 0, 0, d.w, d.h, SRCCOPY);
+        } else {
+            long long need = (long long)h * d.w / w;    // 框高对应多少源像素
+            int sh = need < d.h ? (int)need : d.h;
+            if (sh < 1) sh = 1;
+            int sy = (d.h - sh) / 2;
+            if (sy < 0) sy = 0;
+            if (sy + sh > d.h) sh = d.h - sy;
+            StretchBlt(dc, x, y, w, h, mem, 0, sy, d.w, sh, SRCCOPY);
+        }
+        SelectObject(mem, ob);
+    }
+    DeleteDC(mem);
+}
+
 // 前置声明
 static void BuildTree();
 static void GotoPage(int idx);
@@ -572,15 +800,22 @@ static void UpdateStatusText();
 static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo);
 static void SyncThumbs();
 static void SaveConfig();
+static void PaintMagnifier(HDC dc);
+static void ToggleFullscreen();
+static void SlideTick();
+static void SetSlideshow(bool on);
+static void RefreshCurrent();
 static void ExpandAncestors(const std::wstring& dir);
 static void FeedIfNearEnd();
 
 // ---------------------------------------------------------------- WIC
 // 阅读视角旋转用的变换（rot: 1=左转90 2=180 3=右转90）
+// rot 存的是「顺时针」次数：1 = 右转 90，3 = 左转 90（逆时针）。
+// 以前 1 映射成 Rotate270，导致按「左转」出来的画面是右转，方向正好反着。
 static WICBitmapTransformOptions RotToTransform(int rot) {
-    if (rot == 1) return WICBitmapTransformRotate270;
+    if (rot == 1) return WICBitmapTransformRotate90;
     if (rot == 2) return WICBitmapTransformRotate180;
-    if (rot == 3) return WICBitmapTransformRotate90;
+    if (rot == 3) return WICBitmapTransformRotate270;
     return WICBitmapTransformRotate0;
 }
 
@@ -618,69 +853,112 @@ static bool DecodeFrameEx(IWICBitmapSource* fr, int targetW, int orient, int rot
     IWICBitmapSource* src = fr;
     src->AddRef();
 
-    WICBitmapTransformOptions opt;
-    if (OrientToTransform(orient, &opt)) ApplyRotate(&src, opt);
-    ApplyRotate(&src, RotToTransform(rot));
+    // 旋转不再挂在解码链的最前面。WIC 的 FlipRotator 一旦套在 scaler 前面，
+    // 每次 CopyPixels 都要重解一遍整张 JPEG：一张竖拍手机照片（旋转后 4096 宽、
+    // 要缩到 3392）能卡十几秒，界面就一直停在「读取中」。改成先缩放到目标尺寸、
+    // 最后再旋转一次，代价只有一次小图旋转。带镜像的 EXIF 方向不多，仍走老顺序。
+    WICBitmapTransformOptions optA = WICBitmapTransformRotate0, optB = WICBitmapTransformRotate0;
+    bool hasA = OrientToTransform(orient, &optA);
+    optB = RotToTransform(rot);
+    bool hasB = true;
+    int degA = 0, degB = 0;
+    bool flip = false;
+    if (hasA && optA != WICBitmapTransformRotate0) {
+        if ((int)optA <= 3) degA = (int)optA * 90;
+        else flip = true;
+    }
+    if (hasB && optB != WICBitmapTransformRotate0) {
+        if ((int)optB <= 3) degB = (int)optB * 90;
+        else flip = true;
+    }
+    if (flip) {
+        if (hasA) ApplyRotate(&src, optA);
+        if (hasB) ApplyRotate(&src, optB);
+    }
+    int deg = (degA + degB) % 360;
 
     UINT sw = 0, sh = 0;
     if (FAILED(src->GetSize(&sw, &sh)) || sw == 0 || sh == 0) { src->Release(); return false; }
-    int W = (int)sw, H = (int)sh;
+    int W, H;
+    if (flip) {
+        W = (int)sw; H = (int)sh;
+    } else if (deg == 90 || deg == 270) {
+        W = (int)sh; H = (int)sw;   // 旋转后的宽高互换
+    } else {
+        W = (int)sw; H = (int)sh;
+    }
 
     int tw = (targetW > 0 && targetW < W) ? targetW : W;
     if (tw < 1) tw = 1;
     if (tw > 8192) tw = 8192;
 
-    int y0 = 0, hh = H;
-    bool cropped = false;
-    if (band >= 0 && fullShownH > 0 && bandShownH > 0) {
-        int d0 = band * bandShownH;
-        int d1 = d0 + bandShownH;
-        if (d1 > fullShownH) d1 = fullShownH;
-        if (d0 > fullShownH) d0 = fullShownH;
-        y0 = (int)((long long)d0 * H / fullShownH);
-        int y1 = (int)((long long)d1 * H / fullShownH);
-        if (y1 <= y0) y1 = y0 + 1;
-        if (y1 > H) y1 = H;
-        hh = y1 - y0;
-        cropped = true;
-    }
-
-    int th = (int)((long long)hh * tw / W);
-    if (th < 1) th = 1;
+    int thFull = (int)((long long)H * tw / W);      // 整图缩到 tw 宽之后的高
+    if (thFull < 1) thFull = 1;
 
     const long long kMaxPix = 48LL * 1000 * 1000;
-    if ((long long)tw * th > kMaxPix) {
-        double k = sqrt((double)kMaxPix / ((double)tw * (double)th));
-        tw = (int)(tw * k); th = (int)(th * k);
+    if ((long long)tw * thFull > kMaxPix) {
+        double k = sqrt((double)kMaxPix / ((double)tw * (double)thFull));
+        tw = (int)(tw * k);
+        thFull = (int)(thFull * k);
         if (tw < 1) tw = 1;
-        if (th < 1) th = 1;
+        if (thFull < 1) thFull = 1;
     }
 
-    if (cropped) {
-        Com<IWICBitmapClipper> clip;
-        WICRect rc = { 0, y0, W, hh };
-        if (FAILED(g_wic->CreateBitmapClipper(&clip)) || FAILED(clip->Initialize(src, &rc))) {
-            src->Release();
-            return false;
-        }
-        IWICBitmapSource* ns = clip.p;
-        ns->AddRef();
-        src->Release();
-        src = ns;
-    }
-
-    if (tw != W) {
+    // 先整体缩放到显示宽，再裁分片。
+    // 反过来（先裁后缩）会让 WIC 每取一片都重新解码整张 JPEG，一片能卡好几秒；
+    // 先缩小的图再裁剪代价小得多。
+    int srcW = (int)sw, srcH = (int)sh;
+    int scaleW = tw, scaleH = thFull;
+    if (!flip && (deg == 90 || deg == 270)) { scaleW = thFull; scaleH = tw; }   // 旋转前坐标
+    if (scaleW != srcW || scaleH != srcH) {
         Com<IWICBitmapScaler> sc;
+        // 以前用 Fant（4）高质量插值，缩一张 4000×3000 的照片要一两秒，换成线性（2）
         if (SUCCEEDED(g_wic->CreateBitmapScaler(&sc)) &&
-            SUCCEEDED(sc->Initialize(src, tw, th, (WICBitmapInterpolationMode)4))) {
+            SUCCEEDED(sc->Initialize(src, scaleW, scaleH, (WICBitmapInterpolationMode)2))) {
             IWICBitmapSource* ns = sc.p;
             ns->AddRef();
             src->Release();
             src = ns;
         }
     }
+    if (!flip) ApplyRotate(&src, (WICBitmapTransformOptions)(deg / 90));
+
+    int y0 = 0, hh = thFull;
+    if (band >= 0 && fullShownH > 0 && bandShownH > 0) {
+        int d0 = band * bandShownH;
+        int d1 = d0 + bandShownH;
+        if (d1 > fullShownH) d1 = fullShownH;
+        if (d0 > fullShownH) d0 = fullShownH;
+        y0 = (int)((long long)d0 * thFull / fullShownH);
+        int y1 = (int)((long long)d1 * thFull / fullShownH);
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > thFull) y1 = thFull;
+        if (y0 > thFull) y0 = thFull;
+        hh = y1 - y0;
+        if (hh > 0 && y0 + hh <= thFull) {
+            Com<IWICBitmapClipper> clip;
+            WICRect rc = { 0, y0, tw, hh };
+            if (SUCCEEDED(g_wic->CreateBitmapClipper(&clip)) && SUCCEEDED(clip->Initialize(src, &rc))) {
+                IWICBitmapSource* ns = clip.p;
+                ns->AddRef();
+                src->Release();
+                src = ns;
+            }
+        }
+    }
 
     Com<IWICFormatConverter> conv;
+    {
+        // 把前面那条 clipper/scaler 链先落成一张可读位图再转换，不然 WIC 会在
+        // 每层包装里反复重解 JPEG，一次 CopyPixels 能卡好几秒。
+        Com<IWICBitmap> cache;
+        if (SUCCEEDED(g_wic->CreateBitmapFromSource(src, WICBitmapCacheOnLoad, &cache))) {
+            IWICBitmapSource* ns = cache.p;
+            ns->AddRef();
+            src->Release();
+            src = ns;
+        }
+    }
     if (FAILED(g_wic->CreateFormatConverter(&conv)) ||
         FAILED(conv->Initialize(src, GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone,
                                 nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
@@ -887,13 +1165,39 @@ static bool DecodePage(const Page& p, int targetW, int orient, int band, Dib& ou
 
 // ---------------------------------------------------------------- 解码线程
 static void WorkerLoop() {
+    // 解码线程必须自己初始化 COM：WIC 是 COM 组件，不初始化的话每次调用都要
+    // 走一遍隐式跨 apartment 的慢路径，一张 4000×3000 的照片能卡好几秒，
+    // 界面就一直停在「读取中」。这里用 MTA，解码线程和 UI 线程互不阻塞。
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         Job job;
         {
             std::unique_lock<std::mutex> lk(g.m);
             while (!g.quit && g.q.empty()) g.cv.wait(lk);
-            if (g.quit) return;
-            job = g.q.front(); g.q.pop_front();
+            if (g.quit) { CoUninitialize(); return; }
+            // 取任务：整页（kind=0）永远优先于缩略图。以前是一条 FIFO 混排，
+            // 缩略图栏一次能投几十个任务，当前这张大图排在队尾，就一直「读取中」。
+            size_t pick = 0;
+            for (size_t k = 0; k < g.q.size(); k++)
+                if (g.q[k].kind == 0) { pick = k; break; }
+            job = g.q[pick];
+            g.q.erase(g.q.begin() + pick);
+            // 缩略图任务不再按「在不在可见区」丢弃：后台铺满本来就是有意去缩屏幕外的格子。
+            // 只有这张已经缩好了才跳过，省一次解码。
+            if (job.kind == 1 && job.idx >= 0 && job.idx < (int)g.pages.size() &&
+                g.pages[job.idx].thumb.hbm) {
+                if (job.idx < (int)g.pendThumb.size()) g.pendThumb[job.idx] = 0;
+                continue;
+            }
+            // 整页任务同理：滚动很快时队列里会攒下已经滚过去的大图，白解码好几秒
+            if (job.kind == 0 && (job.idx < g.visPageFirst || job.idx > g.visPageLast)) {
+                if (job.idx >= 0 && job.idx < (int)g.pendPage.size()) g.pendPage[job.idx] = 0;
+                if (job.idx >= 0 && job.idx < (int)g.pages.size() && job.band >= 0) {
+                    Page& pg = g.pages[job.idx];
+                    if (job.band < (int)pg.bandPend.size()) pg.bandPend[job.band] = 0;
+                }
+                continue;
+            }
             if (job.gen != g.gen || job.idx < 0 || job.idx >= (int)g.pages.size()) continue;
         }
 
@@ -928,10 +1232,10 @@ static void WorkerLoop() {
         bool ok = false;
         if (job.kind == 1 && !cacheKey.empty()) {
             Dib c;
-            if (LoadBmp32(ThumbCachePath(cacheKey), c)) { d = c; ok = true; }
+            if (ThumbLoad(HashOf(cacheKey), c)) { d = c; ok = true; }
         }
         if (!ok) ok = DecodePage(src, job.targetW, src.orientation, job.band, d);
-        if (ok && job.kind == 1 && !cacheKey.empty()) SaveBmp32(ThumbCachePath(cacheKey), d);
+        if (ok && job.kind == 1 && !cacheKey.empty()) ThumbSave(HashOf(cacheKey), d);
 
         {
             std::unique_lock<std::mutex> lk(g.m);
@@ -982,6 +1286,9 @@ static void WorkerLoop() {
 }
 
 // ---------------------------------------------------------------- 布局
+// 目录树 + 缩略图栏现在是否占位。全屏看图时 ToggleFullscreen 会把 viewMode 临时
+// 置 0，所以这里跟 viewMode 一致即可；单独留个名字是为了以后好改。
+static bool PanesShown() { return g.viewMode != 0; }
 static int PaneLeftWidth() { return g.viewMode ? (g.treeW + g.thumbW) : 0; }
 static int AreaX() { return PaneLeftWidth(); }
 static int AreaW() { return g.clientW - PaneLeftWidth(); }
@@ -1019,6 +1326,28 @@ static int ThumbImgH() {
 }
 static int ThumbCellH() { return ThumbImgH() + g.smallPx + MulDiv(20, g.dpi, 96); }
 
+// 单张缩略图该按多宽的位图去解码。默认按格子宽就够；但特别宽扁/特别竖长的图，
+// 按格子宽解出来只有十几像素高（或几像素宽），后面再怎么放大都是糊的、还会被
+// 看成「压扁了」。遇到这种就先按「高度也够 imgH」反算一个更宽的位图。
+static int ThumbTargetW(const Page& p) {
+    int base = ThumbImgW();
+    int imgH = ThumbImgH();
+    if (p.natW > 0 && p.natH > 0 && imgH > 0) {
+        double k = (double)p.natW / (double)p.natH;      // 宽高比
+        if (k > 2.5) {                                    // 宽扁图：给足高度
+            int need = (int)((double)imgH * k);
+            if (need > base) base = need;
+        } else if (k < 0.4) {                             // 竖长图：给足宽度的两倍，裁切后不糊
+            int need = (int)((double)(ThumbImgW() * 2) / 1.0);
+            if (need > base) base = need;
+        }
+        int cap = ThumbImgW() * 4;
+        if (cap < 320) cap = 320;
+        if (base > cap) base = cap;
+    }
+    return base < 32 ? 32 : base;
+}
+
 static const int kBandDispH = 1200;     // 每片显示高（逻辑像素）
 static const int kBandTrigger = 2400;   // 显示高超过这个才分片
 
@@ -1030,24 +1359,69 @@ static void FreePageBands(Page& p) {
     p.bandsDone = 0;
 }
 
+// 两栏宽度必须和窗口匹配。窗口缩窄、或者从单栏切回三栏时，树 + 缩略图栏
+// 可能加起来比客户区还宽，那样正图区就只剩十几个像素——所有页被压成一根
+// 16px 的细竖条（就是用户截图里那条「细线」）。任何重排前先收一次。
+static void ClampPanes() {
+    if (!g.viewMode) return;
+    int minTree = MulDiv(110, g.dpi, 96);
+    int minThumb = MulDiv(150, g.dpi, 96);   // 缩略图栏本身也别被压成一条缝
+    int minPage = MulDiv(300, g.dpi, 96);
+    if (g.clientW / 2 > minPage) minPage = g.clientW / 2;
+    int maxLeft = g.clientW - minPage;
+    if (maxLeft < minTree + minThumb) maxLeft = minTree + minThumb;
+    if (g.treeW + g.thumbW > maxLeft) {
+        int t = maxLeft - g.treeW;
+        if (t >= minThumb) {
+            g.thumbW = t;
+        } else {
+            g.thumbW = minThumb;
+            g.treeW = maxLeft - g.thumbW;
+            if (g.treeW < minTree) g.treeW = minTree;
+        }
+    }
+}
+
 static void LayoutPages() {
+    ClampPanes();
     int areaW = AreaW();
     if (areaW < 40) areaW = 40;
     int gp = g.pageGap;
     if (gp < 0) gp = 0;
     if (gp > 60) gp = 60;
+    int availW = areaW - 2 * gp;
+    if (availW < 16) availW = 16;
+    int uniform = 0;
+    if (g.mode == 3) {
+        // 统一宽度：先找已探测页里最窄的那张，全部照它显示（大图缩、窄图不放大）
+        for (size_t i = 0; i < g.pages.size(); i++) {
+            int w = g.pages[i].effW();
+            if (w < 64) continue;      // 几十像素宽的（多半是探测异常或图里的细边）不参与定基准
+            if (uniform == 0 || w < uniform) uniform = w;
+        }
+        if (uniform <= 0) uniform = availW;
+        // 基准再窄也留个下限，否则一张怪图就能把整本压成一根 16px 宽的长条
+        int floorW = MulDiv(160, g.dpi, 96);
+        if (uniform < floorW) uniform = floorW;
+        if (uniform > availW) uniform = availW;    // 最窄那张都比视口宽，就只能铺满视口
+    }
     int y = gp;                       // 顶部同样留 gp，0 时第一张紧贴窗口上沿
     for (size_t i = 0; i < g.pages.size(); i++) {
         Page& p = g.pages[i];
         int ew = p.effW();
         int eh = p.effH();
-        if (ew <= 0) ew = 1;
-        if (eh <= 0) eh = 1;
+        // 尺寸探测出错（宽或高为 0，或者宽只有十几像素却高得离谱）时不要硬算：
+        // 那样这一页会变成一条贯穿整屏的细线，还把它后面的页挤开。按视口宽 4:3 占位。
+        if (ew <= 0 || eh <= 0 || (ew < 32 && eh > 8 * ew)) {
+            ew = availW;
+            eh = (int)((long long)availW * 3 / 4);
+        }
         int dw;
         if (g.mode == 2) dw = (int)((long long)ew * g.zoomPct / 100);
+        else if (g.mode == 3) dw = uniform;
         else if (g.mode == 1) dw = g.fixedW;
         else {
-            dw = areaW - 2 * gp;      // 左右各留 gp，0 时图片满宽
+            dw = availW;              // 左右各留 gp，0 时图片满宽
             if (dw > ew) dw = ew;
         }
         if (dw < 16) dw = 16;
@@ -1156,6 +1530,17 @@ static void SyncVisible() {
         for (size_t b = 0; b < g.pages[i].bands.size(); b++) used += g.pages[i].bands[b].Bytes();
     }
     int counted = 0;
+    int firstVis = -1, lastVis = -1;
+    for (size_t i = 0; i < g.pages.size(); i++) {
+        Page& p = g.pages[i];
+        if (p.y > bottom) break;
+        if (p.y + p.dispH >= top) { if (firstVis < 0) firstVis = (int)i; lastVis = (int)i; }
+    }
+    if (firstVis < 0) firstVis = 0;
+    if (lastVis < firstVis) lastVis = firstVis;
+    g.visPageFirst = firstVis - 2;
+    if (g.visPageFirst < 0) g.visPageFirst = 0;
+    g.visPageLast = lastVis + ahead + 2;
     for (size_t i = 0; i < g.pages.size(); i++) {
         Page& p = g.pages[i];
         if (p.y > bottom || p.y + p.dispH < top) continue;
@@ -1198,8 +1583,9 @@ static void SyncThumbs() {
     int first = firstRow * cols;
     int last = (lastRow + 1) * cols;
     if (last > (int)g.pages.size()) last = (int)g.pages.size();
-    int tw = ThumbImgW();
     std::unique_lock<std::mutex> lk(g.m);
+    g.visThumbFirst = first;
+    g.visThumbLast = last;
     if ((int)g.pendThumb.size() != (int)g.pages.size())
         g.pendThumb.assign(g.pages.size(), 0);
     for (int i = first; i < last; i++) {
@@ -1207,7 +1593,7 @@ static void SyncThumbs() {
         if (p.thumb.hbm || p.thumbFailed) continue;
         if (g.pendThumb[i]) continue;
         g.pendThumb[i] = 2;
-        Job jb = { i, 1, tw, g.gen, -1 };
+        Job jb = { i, 1, ThumbTargetW(p), g.gen, -1 };
         g.q.push_back(jb);
     }
     g.cv.notify_all();
@@ -1352,20 +1738,52 @@ static bool PageLess(const std::wstring& a, const std::wstring& b) {
     return NaturalCmp(a, b) < 0;
 }
 
-// 只列图片文件名（排序好），不取大小，纯字符串活儿，几千个文件也很快
+// 统一排序：名字 / 修改时间，各自可升可降（g.sortMode：0 名字升 1 名字降 2 时间升 3 时间降）
+static bool NameLessMode(const std::wstring& a, unsigned long long at,
+                         const std::wstring& b, unsigned long long bt) {
+    int mode = g.sortMode;
+    if (mode == 0 || mode == 1) {
+        bool fa = IsFinalName(a), fb = IsFinalName(b);
+        if (fa != fb) return !fa;                 // 「最终话」这类永远压到最后
+        bool r = NaturalCmp(a, b) < 0;
+        return (mode == 0) ? r : !r;
+    }
+    if (at != bt) return (mode == 2) ? (at < bt) : (at > bt);
+    return NaturalCmp(a, b) < 0;                  // 修改时间相同就按名字定序，保证稳定
+}
+
+// 枚举目录内容时要不要跳过这一项：默认跳过「点开头」和带隐藏属性的，
+// 勾了「显示隐藏文件」就一律列出来
+static bool SkipHiddenEntry(const WIN32_FIND_DATAW& fd) {
+    if (g.showHidden) return false;
+    if (fd.cFileName[0] == L'.') return true;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) return true;
+    return false;
+}
+
+// 只列图片文件名（按当前排序规则），不取大小，纯字符串活儿，几千个文件也很快
 static bool ListImageNames(const std::wstring& dir, std::vector<std::wstring>& names) {
     names.clear();
+    struct Ent { std::wstring n; unsigned long long t; };
+    std::vector<Ent> ents;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return false;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (fd.cFileName[0] == L'.') continue;
+        if (SkipHiddenEntry(fd)) continue;
         if (!IsImage(fd.cFileName)) continue;
-        names.push_back(fd.cFileName);
+        Ent e;
+        e.n = fd.cFileName;
+        e.t = ((unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        ents.push_back(e);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-    std::sort(names.begin(), names.end(), PageLess);
+    std::sort(ents.begin(), ents.end(), [](const Ent& a, const Ent& b) {
+        return NameLessMode(a.n, a.t, b.n, b.t);
+    });
+    names.reserve(ents.size());
+    for (size_t i = 0; i < ents.size(); i++) names.push_back(ents[i].n);
     return true;
 }
 
@@ -1407,11 +1825,15 @@ static void ListImagesRecursive(const std::wstring& dir, const std::wstring& rel
     HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     std::vector<std::wstring> subs;
-    std::vector<std::wstring> files;
+    struct FEnt { std::wstring n; unsigned long long t; };
+    std::vector<FEnt> files;
     do {
-        if (fd.cFileName[0] == L'.') continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) subs.push_back(fd.cFileName);
-        else files.push_back(fd.cFileName);
+        if (SkipHiddenEntry(fd)) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { subs.push_back(fd.cFileName); continue; }
+        FEnt e;
+        e.n = fd.cFileName;
+        e.t = ((unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        files.push_back(e);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     std::sort(subs.begin(), subs.end(), [](const std::wstring& a, const std::wstring& b) {
@@ -1419,17 +1841,15 @@ static void ListImagesRecursive(const std::wstring& dir, const std::wstring& rel
         if (fa != fb) return !fa;
         return NaturalCmp(a, b) < 0;
     });
-    std::sort(files.begin(), files.end(), [](const std::wstring& a, const std::wstring& b) {
-        bool fa = IsFinalName(a), fb = IsFinalName(b);
-        if (fa != fb) return !fa;
-        return NaturalCmp(a, b) < 0;
+    std::sort(files.begin(), files.end(), [](const FEnt& a, const FEnt& b) {
+        return NameLessMode(a.n, a.t, b.n, b.t);
     });
     for (size_t i = 0; i < files.size(); i++) {
-        if (!IsImage(files[i])) continue;
+        if (!IsImage(files[i].n)) continue;
         Page p;
-        p.name = rel.empty() ? files[i] : (rel + L"/" + files[i]);
-        p.fsPath = Join(dir, files[i].c_str());
-        std::wstring e = LowerExt(files[i]);
+        p.name = rel.empty() ? files[i].n : (rel + L"/" + files[i].n);
+        p.fsPath = Join(dir, files[i].n.c_str());
+        std::wstring e = LowerExt(files[i].n);
         for (size_t k = 0; k < e.size(); k++) e[k] = towupper(e[k]);
         p.fmt = e;
         WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -1513,6 +1933,14 @@ static int FeedMore(int want) {
     return added;
 }
 
+// 双击图片打开时：判断目标图是否已经在 g.pages 里
+static bool PagesContainPath(const std::wstring& path) {
+    for (size_t i = 0; i < g.pages.size(); i++) {
+        if (_wcsicmp(g.pages[i].fsPath.c_str(), path.c_str()) == 0) return true;
+    }
+    return false;
+}
+
 static void CloseAllZips() {
     for (size_t i = 0; i < g.zips.size(); i++) {
         if (g.zips[i]->open) { mz_zip_reader_end(&g.zips[i]->z); g.zips[i]->open = false; }
@@ -1570,7 +1998,7 @@ static int AddZip(const std::wstring& path) {
 static bool ListZipImages(int arc, std::vector<Page>& out) {
     out.clear();
     if (arc < 0 || arc >= (int)g.zips.size() || !g.zips[arc]->open) return false;
-    struct Ent { std::wstring name; int idx; unsigned long long usize; };
+    struct Ent { std::wstring name; int idx; unsigned long long usize; unsigned long long t; };
     std::vector<Ent> ents;
     int n = (int)mz_zip_reader_get_num_files(&g.zips[arc]->z);
     for (int i = 0; i < n; i++) {
@@ -1583,12 +2011,11 @@ static bool ListZipImages(int arc, std::vector<Page>& out) {
         for (size_t k = 0; k < low.size(); k++) low[k] = towlower(low[k]);
         if (low.find(L"__macosx") != std::wstring::npos) continue;
         Ent e; e.name = name; e.idx = i; e.usize = (unsigned long long)st.m_uncomp_size;
+        e.t = (unsigned long long)st.m_time;   // 压缩包内条目的时间，供「按修改时间」排序
         ents.push_back(e);
     }
     std::sort(ents.begin(), ents.end(), [](const Ent& a, const Ent& b) {
-        bool fa = IsFinalName(a.name), fb = IsFinalName(b.name);
-        if (fa != fb) return !fa;
-        return NaturalCmp(a.name, b.name) < 0;
+        return NameLessMode(a.name, a.t, b.name, b.t);
     });
     for (size_t i = 0; i < ents.size(); i++) {
         Page p;
@@ -1648,7 +2075,7 @@ static bool ProbeOne(Page& p, int& frames) {
             w = ww; h = hh2; o = 1; frames = 1; ok = true;
         }
     }
-    if (!ok) {
+    if (!ok || w <= 0 || h <= 0) {
         p.natW = 400; p.natH = 600; p.failed = true;
         return false;
     }
@@ -1698,6 +2125,7 @@ static void ProbeAppend(std::vector<Page>& pages, size_t from) {
 static void ClearPages() {
     AnimClose();
     g_anim.failIdx = -99;
+    g.totalImgs = 0;
     {
         std::unique_lock<std::mutex> lk(g.m);
         g.gen++;
@@ -1737,14 +2165,111 @@ static bool ThumbGap() {
     return false;
 }
 
+// 后台铺缩略图：打开文件夹先投 20 张，之后每秒再投 20 张，一路铺下去。
+// 以前只缩「当前屏幕里那几格」，翻到目录深处永远是空灰块；现在缩略图是按顺序
+// 从第一张开始的，切文件夹后放着不管它自己就会长满整本目录。
+static int QueueThumbJobs(int maxCount) {
+    if (g.pages.empty()) return 0;
+    std::unique_lock<std::mutex> lk(g.m);
+    if ((int)g.pendThumb.size() != (int)g.pages.size())
+        g.pendThumb.assign(g.pages.size(), 0);
+    if (g.q.size() > 60) return 0;              // 队列积压就先不投，别把正图排到后面
+    long long used = 0;
+    for (size_t i = 0; i < g.pages.size(); i++) used += g.pages[i].thumb.Bytes();
+    if (used > 120LL * 1000 * 1000) return 0;   // 缩略图内存上限（约 120MB）
+    int queued = 0;
+    for (size_t i = 0; i < g.pages.size() && queued < maxCount; i++) {
+        Page& p = g.pages[i];
+        if (p.thumb.hbm || p.thumbFailed) continue;
+        if (g.pendThumb[i]) continue;
+        g.pendThumb[i] = 2;
+        Job jb = { (int)i, 1, ThumbTargetW(p), g.gen, -1 };
+        g.q.push_back(jb);
+        queued++;
+    }
+    if (queued) g.cv.notify_all();
+    return queued;
+}
+
+// 每秒一拍：先让缩略图栏多长出 20 格（页表跟着目录走），再缩 20 张
+static void ThumbFeedTick() {
+    if (!g.hwnd || !g.viewMode || g.pages.empty()) return;
+    if (!g.feedDone) {
+        int keepScroll = g.scroll, keepThumb = g.thumbScroll;
+        FeedMore(20);
+        LayoutPages();
+        g.scroll = keepScroll;
+        g.thumbScroll = keepThumb;
+        int ts = MaxThumbScroll();
+        if (g.thumbScroll > ts) g.thumbScroll = ts;
+        UpdateScrollBar();
+    }
+    int q = QueueThumbJobs(20);
+    // 一个都没投出去：要么全缩完了，要么碰到内存上限；两种情况都停表，
+    // 之后滚到哪由 SyncThumbs 补哪
+    if (g.feedDone && q == 0) KillTimer(g.hwnd, 6);
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
 static void KickThumbs() {
     if (!g.hwnd) return;
-    if (g.viewMode && ThumbGap()) {
-        SyncThumbs();
+    if (!g.viewMode) {
+        KillTimer(g.hwnd, 7);
+        KillTimer(g.hwnd, 6);
+        return;
+    }
+    if (ThumbGap()) {
+        SyncThumbs();                            // 屏幕里那几格永远最优先
         SetTimer(g.hwnd, 7, 400, nullptr);
+        QueueThumbJobs(20);                      // 打开文件夹立刻先来 20 张
+        SetTimer(g.hwnd, 6, 1000, nullptr);      // 之后每秒 20 张往后面铺
     } else {
         KillTimer(g.hwnd, 7);
+        KillTimer(g.hwnd, 6);
     }
+}
+
+// ---------------------------------------------------------------- 缩略图多选
+// 多选标记与 pages 等长；换目录 / 刷新后长度会对不上，用 MultiEnsure 补齐
+static void MultiEnsure() {
+    int n = (int)g.pages.size();
+    if ((int)g.multi.size() != n) g.multi.resize(n, 0);
+}
+
+static bool MultiGet(int i) {
+    if (i < 0 || i >= (int)g.multi.size()) return false;
+    return g.multi[i] != 0;
+}
+
+static void MultiSet(int i, bool v) {
+    MultiEnsure();
+    if (i < 0 || i >= (int)g.multi.size()) return;
+    g.multi[i] = v ? 1 : 0;
+}
+
+static int MultiCount() {
+    int n = 0;
+    for (size_t i = 0; i < g.multi.size(); i++) if (g.multi[i]) n++;
+    return n;
+}
+
+static void MultiClear() {
+    g.multi.assign(g.pages.size(), 0);
+    g.multiAnchor = -1;
+}
+
+// 取本次批量操作的目标页：有选中就用选中的，没选中就整本
+static std::vector<int> BatchTargets(bool* usedAll) {
+    std::vector<int> out;
+    MultiEnsure();
+    for (int i = 0; i < (int)g.pages.size(); i++) if (MultiGet(i)) out.push_back(i);
+    if (out.empty()) {
+        for (int i = 0; i < (int)g.pages.size(); i++) out.push_back(i);
+        if (usedAll) *usedAll = true;
+    } else if (usedAll) {
+        *usedAll = false;
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------- 三栏分隔条拖动
@@ -1777,7 +2302,7 @@ static int SplitHitTest(int x, int y) {
 static void ApplySplitDrag(int x) {
     if (!g.viewMode || !g.dragSplit) return;
     int minTree = MulDiv(110, g.dpi, 96);
-    int minThumb = MulDiv(100, g.dpi, 96);
+    int minThumb = MulDiv(150, g.dpi, 96);
     int minPage = MulDiv(300, g.dpi, 96);
     if (g.clientW / 3 > minPage) minPage = g.clientW / 3;
     int maxW;
@@ -1833,7 +2358,9 @@ static void FeedIfNearEnd() {
     if (g.totalH - (g.scroll + pa) > pa + pa / 2) return;   // 离底部还远就不读，省得白扫盘
     g.feedBusy = true;
     size_t before = g.pages.size();
-    int added = FeedMore(kFirstBatch);
+    // 小图一屏能看十几二十张，一次只补 5 张会一直追不上滚动；按一屏的量补一批。
+    int wantFeed = kFirstBatch * 4;
+    int added = FeedMore(wantFeed);
     g.feedBusy = false;
     if (added <= 0) return;
     ProbeAppend(g.pages, before);      // 新页先补真实尺寸，否则布局只有默认 400×600 的怪尺寸
@@ -1864,6 +2391,7 @@ static void FeedIfNearEnd() {
 static void AfterLoad(const std::wstring* jumpToName) {
     ProbeRange(g.pages);
     g.selIndex = -1;
+    MultiClear();          // 换目录 / 刷新后旧的选中不再有意义
     LayoutPages();
     g.scroll = 0;
     UpdateScrollBar();
@@ -1923,6 +2451,7 @@ static void NoImagesText(const std::wstring& what) {
 }
 
 static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
+    DWORD tLoad = GetTickCount();
     ClearPages();
     ResetSources();
     g.dir = dir;
@@ -1932,16 +2461,44 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     PushSource(0, dir, FileNameOf(dir), dir, -1);
     FeedReset();
     g.feedCurDir = dir;
-    ListImages(dir, g.pages, kFirstBatch, &g.feedNames);    // 先只读前 5 张
-    g.feedDone = g.feedNames.empty();
+    // 图多的目录不能一上来就全建页：几千张时探测尺寸会把界面卡在「读取中」。
+    // 策略：先扫一遍文件名拿总数（很快），超过 1000 张就只先建排序前 100 页，
+    // 剩下的名字留在 feedNames，滚动到底再一页页续；1000 张以内仍是最初的 5 页。
+    {
+        std::vector<std::wstring> names;
+        ListImageNames(dir, names);
+        g.totalImgs = (int)names.size();
+        size_t first = names.size() > 1200 ? 200 : names.size();   // 建页只是取文件名+文件大小，很便宜；再大的目录才分批（几千张才会一次探测卡住）
+        if (first > names.size()) first = names.size();
+        for (size_t i = 0; i < first; i++) {
+            Page pg;
+            MakePage(dir, names[i], L"", pg);
+            g.pages.push_back(pg);
+        }
+        g.feedNames.assign(names.begin() + first, names.end());
+        g.feedDone = g.feedNames.empty();
+    }
+    // 双击某张图打开：目标图很可能排在首批之后，继续往后喂页直到它出现，
+    // 除非目标图在很后面 —— 那种情况宁可从第一张看起，也不要把几千页全建出来。
+    if (jumpTo && !g.pages.empty()) {
+        int guard = 0;
+        while (!g.feedDone && !PagesContainPath(*jumpTo) && g.pages.size() < 400 && guard++ < 8)
+            FeedMore(64);
+    }
     if (g.pages.empty()) {
-        // 点了盘符/大目录时不要深扫（会卡界面），只往下找少量层；
-        // 子目录也是一批一批喂，不是一次全扫完
-        bool isRootDrive = !dir.empty() && dir[dir.size() - 1] == L'\\' && dir.size() <= 3;
-        CollectSubDirs(dir, L"", g.feedSubs, isRootDrive ? 1 : 3);
-        g.feedRecursive = true;
-        g.feedDone = g.feedSubs.empty();
-        FeedMore(kFirstBatch);
+        // 这个目录自己没图片时：默认就停在「这里没有图片」，不自动往下挖子目录 ——
+        // 以前会自动扫 1~3 层子目录，结果一打开盘符/空目录，缩略图栏里就混进一堆
+        // 别的文件夹的图，还拖慢后台加载。只有开了「漫画模式」才往下收（连着看下一本）。
+        if (g.continueNext) {
+            bool isRootDrive = !dir.empty() && dir[dir.size() - 1] == L'\\' && dir.size() <= 3;
+            CollectSubDirs(dir, L"", g.feedSubs, isRootDrive ? 1 : 3);
+            g.feedRecursive = true;
+            g.feedDone = g.feedSubs.empty();
+            FeedMore(kFirstBatch);
+        } else {
+            g.feedRecursive = false;
+            g.feedDone = true;
+        }
     }
     if (g.pages.empty()) {
         NoImagesText(L"这里没有图片，点左边的文件夹继续往下找");
@@ -1952,6 +2509,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
                                L" subs=" + std::to_wstring(g.feedSubs.size()) +
                                (g.feedDone ? L" done" : L""));
     AfterLoad(jumpTo);
+    PerfMark("LoadDir(整本重扫+探测)", tLoad);
 }
 
 static bool LoadZipFile(const std::wstring& path) {
@@ -2054,7 +2612,7 @@ static bool DirHasFiles(const std::wstring& dir) {
     if (h == INVALID_HANDLE_VALUE) return false;
     bool has = false;
     do {
-        if (fd.cFileName[0] == L'.') continue;
+        if (SkipHiddenEntry(fd)) continue;
         has = true;
         break;
     } while (FindNextFileW(h, &fd));
@@ -2171,9 +2729,8 @@ static std::vector<std::wstring> ListSubDirs(const std::wstring& dir) {
     HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return out;
     do {
-        if (fd.cFileName[0] == L'.') continue;
+        if (SkipHiddenEntry(fd)) continue;
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) continue;
         out.push_back(fd.cFileName);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -2264,7 +2821,7 @@ static std::vector<std::wstring> ListArchiveFiles(const std::wstring& dir) {
     HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return out;
     do {
-        if (fd.cFileName[0] == L'.') continue;
+        if (SkipHiddenEntry(fd)) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
         if (!IsArchiveName(fd.cFileName)) continue;
         out.push_back(fd.cFileName);
@@ -2291,7 +2848,7 @@ static bool DirHasImages(const std::wstring& dir) {
     bool found = false;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (fd.cFileName[0] == L'.') continue;
+        if (SkipHiddenEntry(fd)) continue;
         if (IsImage(fd.cFileName)) { found = true; break; }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -2607,7 +3164,11 @@ static void UpdateStatusText() {
         wchar_t b[220];
         swprintf(b, 220, L"%dx%d   %ls   %ls", p.effW(), p.effH(), p.sizeText.c_str(), p.fmt.c_str());
         g.stInfo = b;
-        swprintf(b, 220, L"第 %d/%d%s 页", idx + 1, (int)g.pages.size(), g.feedDone ? L"" : L"+");
+        if (g.totalImgs > (int)g.pages.size())
+            swprintf(b, 220, L"第 %d/%d%ls 页（共 %d 张）", idx + 1, (int)g.pages.size(),
+                     g.feedDone ? L"" : L"+", g.totalImgs);
+        else
+            swprintf(b, 220, L"第 %d/%d%ls 页", idx + 1, (int)g.pages.size(), g.feedDone ? L"" : L"+");
         g.stPage = b;
         if (p.rot == 1 || p.rot == 3) g.stPage += L"  ·  已旋转";
         else if (p.rot == 2) g.stPage += L"  ·  已倒转";
@@ -2616,6 +3177,7 @@ static void UpdateStatusText() {
         if (lab.empty()) lab = g.arcLabel;
         if (!lab.empty()) g.stPage += L"  ·  " + lab;
         if (g.mode == 1) swprintf(b, 220, L"宽 %dpx", p.dispW);
+        else if (g.mode == 3) swprintf(b, 220, L"统一宽 %dpx", p.dispW);
         else {
             int ew = p.effW() > 0 ? p.effW() : 1;
             int zoom = (int)(p.dispW * 100.0 / ew + 0.5);
@@ -2742,11 +3304,19 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
         RECT cell = { cx, cy + 3, cx + cellW, cy + cellH - 3 };
         bool sel = (i == cur);
         bool marked = (i == g.selIndex);      // 手动选中（右键/单击缩略图）的那页
-        HBRUSH cb = CreateSolidBrush(sel ? RGB(0xDC, 0xEA, 0xFB)
+        bool msel = MultiGet((int)i);         // Ctrl / Shift 多选中的一格
+        HBRUSH cb = CreateSolidBrush(msel ? RGB(0xE2, 0xF6, 0xE2)
+                                   : sel ? RGB(0xDC, 0xEA, 0xFB)
                                    : marked ? RGB(0xFF, 0xF5, 0xDC) : RGB(0xFF, 0xFF, 0xFF));
         FillRect(dc, &cell, cb);
         DeleteObject(cb);
-        if (sel) {
+        if (msel) {
+            HPEN sp = CreatePen(PS_SOLID, 2, RGB(0x28, 0xA7, 0x45));
+            HGDIOBJ op = SelectObject(dc, sp);
+            Rectangle(dc, cell.left, cell.top, cell.right, cell.bottom);
+            SelectObject(dc, op);
+            DeleteObject(sp);
+        } else if (sel) {
             HPEN sp = CreatePen(PS_SOLID, 2, RGB(0x1A, 0x73, 0xE8));
             HGDIOBJ op = SelectObject(dc, sp);
             Rectangle(dc, cell.left, cell.top, cell.right, cell.bottom);
@@ -2765,14 +3335,47 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
         bool drew = false;
         std::unique_lock<std::mutex> lk(g.m);
         if (p.thumb.bits) {
-            int dw = imgW, dh = imgH;
+            // 先按原图宽高比等比塞进格子（contain），四个边留白；
+            // 要是缩完某一边不到格子的一半，那图就细得像根线了，
+            // 这时改成「等比放大 + 居中裁掉两边」，让缩略图始终占满格子一半以上。
             double k = (double)p.thumb.w / (p.thumb.h > 0 ? p.thumb.h : 1);
-            if (k > (double)imgW / imgH) dh = (int)(imgW / k);
-            else dw = (int)(imgH * k);
+            int dw, dh;
+            if (k > (double)imgW / (double)imgH) {
+                dw = imgW;
+                dh = (int)(imgW / k + 0.5);
+            } else {
+                dh = imgH;
+                dw = (int)(imgH * k + 0.5);
+            }
             if (dw < 1) dw = 1;
             if (dh < 1) dh = 1;
-            int dx = ix + (imgW - dw) / 2, dy = iy + (imgH - dh) / 2;
-            DrawDib(dc, dx, dy, dw, dh, p.thumb);
+            // 面积判定：正常比例的图画满格子时占比很高，保持完整显示不动它；
+            // 只有扁平/竖长到「塞进去只剩一条」的（占比不足 40%），才等比放大后居中裁掉
+            // 两边铺满格子——缩放比例仍然等于原图，只是视野变窄，绝不变形。
+            double areaRatio = (double)dw * (double)dh / ((double)imgW * (double)imgH);
+            int fit = g.thumbFit;
+            if (fit < 0 || fit > 3) fit = 3;
+            if (fit == 3 && areaRatio < 0.40) {
+                DrawDibCrop(dc, ix, iy, imgW, imgH, p.thumb);      // 最佳宽高比 + 极端比例：铺满格子
+            } else if (fit == 2) {
+                DrawDibFillWidth(dc, ix, iy, imgW, imgH, p.thumb); // 保持窗口宽度：宽度铺满，高的部分裁掉
+            } else {
+                int cx2 = 0, cy2 = 0, dw2 = dw, dh2 = dh;
+                if (fit == 1) {
+                    // 保持原图比例：小图不放大，按原图像素显示；大图照比例缩小
+                    int nw = p.natW, nh = p.natH;
+                    if (nw <= 0 || nh <= 0) { nw = p.thumb.w; nh = p.thumb.h; }
+                    double s = (double)nw / (double)(nh > 0 ? nh : 1);
+                    if ((double)nw <= (double)imgW && (double)nh <= (double)imgH) {
+                        dw2 = nw < imgW ? nw : imgW;
+                        dh2 = (int)(dw2 / s + 0.5);
+                        if (dh2 > imgH) { dh2 = imgH; dw2 = (int)(dh2 * s + 0.5); }
+                    }
+                }
+                cx2 = ix + (imgW - dw2) / 2;
+                cy2 = iy + (imgH - dh2) / 2;
+                DrawDib(dc, cx2, cy2, dw2, dh2, p.thumb);          // 适应窗口 / 保持原图比例：完整显示
+            }
             drew = true;
         }
         lk.unlock();
@@ -2916,6 +3519,7 @@ static void PaintAll(HWND hwnd) {
     DeleteObject(pen);
 
     BitBlt(hdc, 0, 0, g.clientW, g.clientH, g.backDC, 0, 0, SRCCOPY);
+    if (g.magnifyOn) PaintMagnifier(hdc);   // 贴屏后再画：从离屏位图取源，保证不被覆盖
     EndPaint(hwnd, &ps);
     if (g.dumpOnPaint) DumpBack();
 }
@@ -2965,6 +3569,17 @@ static void DumpBack() {
 // ---------------------------------------------------------------- 配置
 static std::wstring IniPath() { return Join(ExeDir(), L"config_cpp.ini"); }
 
+// 系统「文档」目录（中文系统上是 %USERPROFILE%\Documents，不写死名字）
+static std::wstring KnownDir(const KNOWNFOLDERID& id) {
+    wchar_t* p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)) && p) {
+        out = p;
+        CoTaskMemFree(p);
+    }
+    return out;
+}
+
 static void SaveConfig() {
     std::wstring f = IniPath();
     RECT r;
@@ -2973,8 +3588,11 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", r.left); WritePrivateProfileStringW(L"win", L"x", b, f.c_str());
     swprintf(b, 64, L"%d", r.top); WritePrivateProfileStringW(L"win", L"y", b, f.c_str());
     swprintf(b, 64, L"%d", r.right - r.left); WritePrivateProfileStringW(L"win", L"cx", b, f.c_str());
+    swprintf(b, 64, L"%d", r.right - r.left); WritePrivateProfileStringW(L"win", L"cw", b, f.c_str());
     swprintf(b, 64, L"%d", r.bottom - r.top); WritePrivateProfileStringW(L"win", L"cy", b, f.c_str());
     WritePrivateProfileStringW(L"app", L"dir", g.dir.c_str(), f.c_str());
+    swprintf(b, 64, L"%d", g.rememberLast ? 1 : 0); WritePrivateProfileStringW(L"app", L"remember", b, f.c_str());
+    WritePrivateProfileStringW(L"app", L"startdir", g.startDir.c_str(), f.c_str());
     WritePrivateProfileStringW(L"app", L"root", g.rootDir.c_str(), f.c_str());
     swprintf(b, 64, L"%d", g.fontLevel); WritePrivateProfileStringW(L"app", L"font", b, f.c_str());
     swprintf(b, 64, L"%d", g.batch); WritePrivateProfileStringW(L"app", L"batch", b, f.c_str());
@@ -2985,8 +3603,15 @@ static void SaveConfig() {
     int top = TopPageIndex();
     if (top < 0) top = 0;
     swprintf(b, 64, L"%d", top); WritePrivateProfileStringW(L"app", L"pos", b, f.c_str());
+    swprintf(b, 64, L"%d", g.continueNext ? 1 : 0); WritePrivateProfileStringW(L"app", L"comic", b, f.c_str());
     swprintf(b, 64, L"%d", g.continueNext ? 1 : 0); WritePrivateProfileStringW(L"app", L"cont", b, f.c_str());
+    swprintf(b, 64, L"%d", g.showHidden ? 1 : 0); WritePrivateProfileStringW(L"app", L"hidden", b, f.c_str());
+    swprintf(b, 64, L"%d", g.thumbFit); WritePrivateProfileStringW(L"app", L"thumbfit", b, f.c_str());
     swprintf(b, 64, L"%d", g.zoomPct); WritePrivateProfileStringW(L"app", L"zoom", b, f.c_str());
+    swprintf(b, 64, L"%d", g.sortMode); WritePrivateProfileStringW(L"app", L"sort", b, f.c_str());
+    swprintf(b, 64, L"%d", g.slideMs); WritePrivateProfileStringW(L"app", L"slide", b, f.c_str());
+    swprintf(b, 64, L"%d", g.magnifyOn ? 1 : 0); WritePrivateProfileStringW(L"app", L"mag", b, f.c_str());
+    swprintf(b, 64, L"%d", g.magZoom); WritePrivateProfileStringW(L"app", L"magzoom", b, f.c_str());
     swprintf(b, 64, L"%d", g.treeW); WritePrivateProfileStringW(L"app", L"treew", b, f.c_str());
     swprintf(b, 64, L"%d", g.thumbW); WritePrivateProfileStringW(L"app", L"thumbw", b, f.c_str());
     swprintf(b, 64, L"%d", g.orgSep); WritePrivateProfileStringW(L"app", L"orgsep", b, f.c_str());
@@ -3015,16 +3640,29 @@ static void LoadConfig() {
     g.fixedW = IniInt(L"app", L"width", 1400);
     g.viewMode = 0;   // 启动一律「浏览图」单栏，需要三栏双击/右键切换
     g.posPage = IniInt(L"app", L"pos", 0);
-    g.continueNext = IniInt(L"app", L"cont", 1) != 0;
+    g.continueNext = IniInt(L"app", L"comic", 0) != 0;   // 漫画模式默认关：读完这本就停
+    g.showHidden = IniInt(L"app", L"hidden", 0) != 0;    // 隐藏文件默认不列
+    g.rememberLast = IniInt(L"app", L"remember", 0) != 0; // 默认不记：每次启动回到默认目录 + 右侧 1/5 竖栏
+    ZeroMemory(buf, sizeof(buf));
+    GetPrivateProfileStringW(L"app", L"startdir", L"", buf, 1024, f.c_str());
+    g.startDir = buf;                                     // 空 = 用系统文档目录
+    g.thumbFit = IniInt(L"app", L"thumbfit", 3);         // 缩略图显示方式，默认「保持最佳宽高比」
     g.zoomPct = IniInt(L"app", L"zoom", 100);
     g.orgSep = IniInt(L"app", L"orgsep", 7);      // 默认：空格 / 下划线 / 竖线 都识别
     g.orgKeep = IniInt(L"app", L"orgkeep", 1);    // 默认：组内保留原名「作者 漫画名」
     g.pageGap = IniInt(L"app", L"gap", 8);        // 页间距，0 = 图与图紧贴
+    g.sortMode = IniInt(L"app", L"sort", 0);      // 0 名字升 1 名字降 2 时间升 3 时间降
+    if (g.sortMode < 0 || g.sortMode > 3) g.sortMode = 0;
+    g.slideMs = IniInt(L"app", L"slide", 3000);
+    if (g.slideMs < 500 || g.slideMs > 60000) g.slideMs = 3000;
+    g.magnifyOn = IniInt(L"app", L"mag", 0) != 0;
+    g.magZoom = IniInt(L"app", L"magzoom", 20);
+    if (g.magZoom < 10 || g.magZoom > 80) g.magZoom = 20;
     if (g.orgSep < 1 || g.orgSep > 7) g.orgSep = 7;
     if (g.orgKeep != 0 && g.orgKeep != 1) g.orgKeep = 1;
     if (g.pageGap < 0) g.pageGap = 0;
     if (g.pageGap > 60) g.pageGap = 60;
-    if (g.mode != 0 && g.mode != 1) g.mode = 0;
+    if (g.mode < 0 || g.mode > 3) g.mode = 0;
     if (g.viewMode != 0 && g.viewMode != 1) g.viewMode = 0;
     if (g.batch != 5 && g.batch != 10 && g.batch != 20) g.batch = 10;
     if (g.fontLevel < 1 || g.fontLevel > 4) g.fontLevel = 2;
@@ -3080,7 +3718,15 @@ enum {
     IDM_3PANE, IDM_NEXT, IDM_PREV, IDM_EXIT,
     IDM_ROT_L, IDM_ROT_R, IDM_ROT_RESET, IDM_REFRESH, IDM_CONT, IDM_ZOOM_RESET,
     IDM_ROT_ALL0, IDM_FULLMENU, IDM_ORGANIZE, IDM_ORGSET,
-    IDM_GAP0, IDM_GAP4, IDM_GAP8, IDM_GAP16, IDM_GAP24
+    IDM_GAP0, IDM_GAP4, IDM_GAP8, IDM_GAP16, IDM_GAP24,
+    IDM_SORT_NAME_ASC, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC,
+    IDM_UNIW, IDM_FULL, IDM_SLIDE, IDM_SLIDE2, IDM_SLIDE3, IDM_SLIDE5, IDM_SLIDE8,
+    IDM_ACTUAL, IDM_MAGNI, IDM_RENAME0, IDM_RENAME1, IDM_CONV_JPG, IDM_CONV_PNG,
+    IDM_MAGZ15, IDM_MAGZ20, IDM_MAGZ30, IDM_MAGZ40, IDM_MAGZ60, IDM_HIDDEN,
+    IDM_THFIT0, IDM_THFIT1, IDM_THFIT2, IDM_THFIT3,
+    IDM_MULTI_ALL, IDM_MULTI_NONE, IDM_MULTI_INV,
+    IDM_BATCH_L90, IDM_BATCH_R90, IDM_BATCH_FLIPV, IDM_BATCH_FLIPH, IDM_BATCH_JOIN,
+    IDM_BATCH_EXT, IDM_BATCH_PREFIX, IDM_BATCH_SUFFIX, IDM_NEXTBOOK, IDM_STARTMEM, IDM_SETSTART
 };
 
 // 按作者整理的命名/分隔规则设置框（自绘小窗口，无资源依赖）
@@ -3191,6 +3837,94 @@ static void OrgCfgBox(HWND owner) {
     SetForegroundWindow(owner);
 }
 
+// ---------------------------------------------------------------- 单行文本输入框
+// 程序里没有资源对话框，批量改扩展名这类操作要现填一个字，就自己造一个
+static bool g_promptOk = false;
+static HWND g_promptEdit = nullptr;
+
+static LRESULT CALLBACK PromptProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == WM_COMMAND) {
+        int id = LOWORD(w);
+        if (id == IDOK || id == IDOK + 100) {
+            wchar_t buf[512] = {};
+            if (g_promptEdit) GetWindowTextW(g_promptEdit, buf, 511);
+            std::wstring* out = (std::wstring*)GetWindowLongPtrW(h, GWLP_USERDATA);
+            if (out) *out = buf;
+            g_promptOk = true;
+            DestroyWindow(h);
+            return 0;
+        }
+        if (id == IDCANCEL) { g_promptOk = false; DestroyWindow(h); return 0; }
+        return 0;
+    }
+    if (msg == WM_CLOSE) { g_promptOk = false; DestroyWindow(h); return 0; }
+    return DefWindowProcW(h, msg, w, l);
+}
+
+static bool PromptBox(HWND owner, const wchar_t* title, const wchar_t* label,
+                      const std::wstring& defval, std::wstring& out) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = PromptProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"ViewerPrompt";
+        RegisterClassW(&wc);
+        reg = true;
+    }
+    int u = g.uiPx > 0 ? g.uiPx : 16;
+    int W = MulDiv(420, u, 16), H = MulDiv(190, u, 16);
+    RECT orc;
+    GetWindowRect(owner, &orc);
+    int x = orc.left + ((orc.right - orc.left) - W) / 2;
+    int y = orc.top + ((orc.bottom - orc.top) - H) / 2;
+    HFONT f = g.fontUI ? g.fontUI : (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+
+    g_promptOk = false;
+    g_promptEdit = nullptr;
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ViewerPrompt", title,
+                             WS_POPUP | WS_CAPTION | WS_SYSMENU, x, y, W, H,
+                             owner, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!h) return false;
+    SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)&out);
+
+    int px = MulDiv(18, u, 16), py = MulDiv(16, u, 16);
+    HWND lb = CreateWindowExW(0, L"STATIC", label, WS_CHILD | WS_VISIBLE,
+                              px, py, W - 2 * px, MulDiv(22, u, 16),
+                              h, nullptr, GetModuleHandleW(nullptr), nullptr);
+    g_promptEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", defval.c_str(),
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+                                   px, py + MulDiv(26, u, 16), W - 2 * px, MulDiv(28, u, 16),
+                                   h, nullptr, GetModuleHandleW(nullptr), nullptr);
+    int btnY = H - MulDiv(52, u, 16);
+    HWND okb = CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+                               W - MulDiv(190, u, 16), btnY, MulDiv(80, u, 16), MulDiv(26, u, 16),
+                               h, (HMENU)(UINT_PTR)IDOK, GetModuleHandleW(nullptr), nullptr);
+    HWND nob = CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                               W - MulDiv(100, u, 16), btnY, MulDiv(80, u, 16), MulDiv(26, u, 16),
+                               h, (HMENU)(UINT_PTR)IDCANCEL, GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(lb, WM_SETFONT, (WPARAM)f, 1);
+    SendMessageW(g_promptEdit, WM_SETFONT, (WPARAM)f, 1);
+    SendMessageW(okb, WM_SETFONT, (WPARAM)f, 1);
+    SendMessageW(nob, WM_SETFONT, (WPARAM)f, 1);
+
+    EnableWindow(owner, FALSE);
+    ShowWindow(h, SW_SHOW);
+    SetForegroundWindow(h);
+    SetFocus(g_promptEdit);
+    SendMessageW(g_promptEdit, EM_SETSEL, 0, -1);
+    MSG m2;
+    while (IsWindow(h) && GetMessageW(&m2, nullptr, 0, 0)) {
+        if (!IsDialogMessageW(h, &m2)) { TranslateMessage(&m2); DispatchMessageW(&m2); }
+    }
+    if (IsWindow(h)) DestroyWindow(h);
+    EnableWindow(owner, TRUE);
+    SetForegroundWindow(owner);
+    return g_promptOk;
+}
+
 // 按作者整理：把「作者 漫画名」的文件夹移动到 <当前目录>\<作者>\<漫画名>
 static void OrganizeByAuthor(HWND hwnd) {
     std::wstring dir = g.dir;
@@ -3274,12 +4008,186 @@ static void OrganizeByAuthor(HWND hwnd) {
     MessageBoxW(hwnd, done.c_str(), L"按作者整理", MB_OK | (errN ? MB_ICONWARNING : MB_ICONINFORMATION));
 }
 
+// ---------------------------------------------------------------- 全屏 / 幻灯片 / 放大镜
+// 全屏 = 只看这一张：三栏（目录树 + 缩略图）临时收起，退出时还原成进来前的样子。
+// 这样「双击缩略图打开」和「Esc 回到缩略图」就是同一个开关，和 ACDSee 3.1 的
+// Browser / Viewer 两个窗口来回切换是同一套手感。
+static void ToggleFullscreen() {
+    if (!g.hwnd) return;
+    int cur = TopPageIndex();
+    if (cur < 0) cur = 0;
+    if (!g.fullscreen) {
+        g.preStyle = (DWORD)GetWindowLongPtrW(g.hwnd, GWL_STYLE);
+        GetWindowRect(g.hwnd, &g.preRect);
+        g.preViewMode = g.viewMode;
+        g.viewMode = 0;
+        MONITORINFO mi;
+        ZeroMemory(&mi, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        RECT mr = g.preRect;
+        HMONITOR mon = MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST);
+        if (mon && GetMonitorInfoW(mon, &mi)) mr = mi.rcMonitor;
+        SetWindowLongPtrW(g.hwnd, GWL_STYLE, (LONG_PTR)((g.preStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP));
+        SetWindowPos(g.hwnd, HWND_TOP, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top,
+                     SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        g.fullscreen = true;
+        g.selIndex = cur;
+    } else {
+        SetWindowLongPtrW(g.hwnd, GWL_STYLE, (LONG_PTR)g.preStyle);
+        SetWindowPos(g.hwnd, HWND_TOP, g.preRect.left, g.preRect.top,
+                     g.preRect.right - g.preRect.left, g.preRect.bottom - g.preRect.top,
+                     SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        g.fullscreen = false;
+        g.viewMode = g.preViewMode;      // 回到三栏（如果进来时是三栏）
+    }
+    ShowWindow(g.hwnd, SW_SHOW);
+    RelayoutAndRedraw();
+    if (!g.fullscreen && PanesShown()) {
+        // 落点：退出时看的那一张，缩略图跟着滚过去并选中，和 ACDSee 退出 Viewer
+        // 回到 Browser 时那张被框选、Browser 也停在原处是一回事
+        g.selIndex = cur;
+        GotoPage(cur);
+    }
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+static void SlideTick() {
+    if (!g.slideshow) return;
+    int t = TopPageIndex();
+    if (t < 0) return;
+    if (t + 1 < (int)g.pages.size() || !g.feedDone) GotoPage(t + 1);
+    else GotoPage(0);            // 到头了从头再来
+}
+
+static void SetSlideshow(bool on) {
+    g.slideshow = on;
+    if (g.hwnd) {
+        if (on) SetTimer(g.hwnd, 9, (UINT)g.slideMs, nullptr);
+        else KillTimer(g.hwnd, 9);
+        UpdateStatusText();
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+    }
+}
+
+// 放大镜：光标处 2 倍局部放大，画成右上/左上自动避让的小方框
+static void PaintMagnifier(HDC dc) {
+    if (!g.magnifyOn || !g.hwnd) return;
+    POINT pt;
+    if (g.magX >= 0) {
+        pt.x = g.magX;
+        pt.y = g.magY;
+    } else {
+        if (!GetCursorPos(&pt)) return;
+        ScreenToClient(g.hwnd, &pt);
+    }
+    int areaH = PageAreaH();
+    if (pt.x < 0 || pt.y < 0 || pt.y >= areaH) return;
+    int areaX = g.viewMode ? g.treeW + g.thumbW : 0;
+    int areaW = g.viewMode ? (g.clientW - g.treeW - g.thumbW) : g.clientW;
+    if (areaW < 40) return;
+    if (g.viewMode && pt.x < areaX) return;
+
+    int box = MulDiv(200, g.dpi, 96);
+    int zoomX10 = g.magZoom > 0 ? g.magZoom : 20;
+
+    std::unique_lock<std::mutex> lk(g.m);
+    for (size_t i = 0; i < g.pages.size(); i++) {
+        Page& p = g.pages[i];
+        int y = p.y - g.scroll;
+        if (pt.y < y || pt.y >= y + p.dispH) continue;
+        int ax = areaX + (areaW - p.dispW) / 2;
+        if (ax < areaX) ax = areaX;
+        if (pt.x < ax || pt.x >= ax + p.dispW) return;
+        if (p.dispW <= 0 || p.dispH <= 0) return;
+
+        // 直接从已经画好的画面里抠一块来放大：分片长图、还没解码完的页也都能看清楚
+        int sw = MulDiv(box, 10, zoomX10), sh = sw;
+        if (sw > p.dispW) sw = p.dispW;
+        if (sh > p.dispH) sh = p.dispH;
+        if (sw < 8 || sh < 8) return;
+        int s0x = pt.x - sw / 2, s0y = pt.y - sh / 2;
+        if (s0x < ax) s0x = ax;
+        if (s0y < y) s0y = y;
+        if (s0x + sw > ax + p.dispW) s0x = ax + p.dispW - sw;
+        if (s0y + sh > y + p.dispH) s0y = y + p.dispH - sh;
+
+        int bx = pt.x + 26, by = pt.y + 26;
+        if (bx + box > areaX + areaW) bx = pt.x - 26 - box;
+        if (by + box > areaH) by = pt.y - 26 - box;
+        if (bx < areaX) bx = areaX;
+        if (by < 0) by = 0;
+
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, box, box);
+        HGDIOBJ ob = SelectObject(mem, bmp);
+        HDC src = g.backDC ? g.backDC : dc;   // 源始终取离屏位图（窗口 DC 在 DWM 下读不到内容）
+        if (ob) {
+            SetStretchBltMode(mem, COLORONCOLOR);
+            StretchBlt(mem, 0, 0, box, box, src, s0x, s0y, sw, sh, SRCCOPY);
+            BitBlt(dc, bx, by, box, box, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, ob);
+        }
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(mem);
+
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(0x2E, 0xD3, 0xB7));
+        HGDIOBJ op = SelectObject(dc, pen);
+        HGDIOBJ obr = SelectObject(dc, GetStockObject(NULL_BRUSH));   // 关键：空刷，否则白刷会盖掉放大内容
+        Rectangle(dc, bx - 1, by - 1, bx + box + 1, by + box + 1);
+        SelectObject(dc, obr);
+        SelectObject(dc, op);
+        DeleteObject(pen);
+        return;
+    }
+}
+
 static void ShowMenu(HWND hwnd) {
     POINT pt;
     GetCursorPos(&pt);
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, IDM_OPEN_DIR, L"打开文件夹…");
     AppendMenuW(m, MF_STRING, IDM_OPEN_FILE, L"打开文件…（图片 / zip / cbz / 7z / rar）");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g.fullscreen ? MF_CHECKED : 0), IDM_FULL, L"全屏（F11，Esc 退出前先退全屏）");
+    HMENU subSl = CreatePopupMenu();
+    AppendMenuW(subSl, MF_STRING | (g.slideshow ? MF_CHECKED : 0), IDM_SLIDE, L"开始 / 停止");
+    AppendMenuW(subSl, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(subSl, MF_STRING | (g.slideMs == 2000 ? MF_CHECKED : 0), IDM_SLIDE2, L"每 2 秒");
+    AppendMenuW(subSl, MF_STRING | (g.slideMs == 3000 ? MF_CHECKED : 0), IDM_SLIDE3, L"每 3 秒");
+    AppendMenuW(subSl, MF_STRING | (g.slideMs == 5000 ? MF_CHECKED : 0), IDM_SLIDE5, L"每 5 秒");
+    AppendMenuW(subSl, MF_STRING | (g.slideMs == 8000 ? MF_CHECKED : 0), IDM_SLIDE8, L"每 8 秒");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subSl, L"幻灯片（按间隔翻到下一页）");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    HMENU subBatch = CreatePopupMenu();
+    AppendMenuW(subBatch, MF_STRING, IDM_RENAME0, L"批量重命名：目录名_001");
+    AppendMenuW(subBatch, MF_STRING, IDM_RENAME1, L"批量重命名：纯序号 001");
+    AppendMenuW(subBatch, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(subBatch, MF_STRING, IDM_CONV_JPG, L"批量转格式 → JPEG（converted 子目录）");
+    AppendMenuW(subBatch, MF_STRING, IDM_CONV_PNG, L"批量转格式 → PNG（converted 子目录）");
+
+    // 选中图片的批量操作（Ctrl 点选 / Shift 连选，没选就按整本处理）
+    int multiN = MultiCount();
+    wchar_t batchTitle[128];
+    if (multiN > 0) swprintf(batchTitle, 128, L"选中图片（已选 %d 张，直接改原图）", multiN);
+    else swprintf(batchTitle, 128, L"选中图片（未勾选，原地改不可用）");
+    HMENU subSel = CreatePopupMenu();
+    AppendMenuW(subSel, MF_STRING, IDM_MULTI_ALL, L"全选");
+    AppendMenuW(subSel, MF_STRING, IDM_MULTI_NONE, L"取消选择");
+    AppendMenuW(subSel, MF_STRING, IDM_MULTI_INV, L"反选");
+    AppendMenuW(subSel, MF_SEPARATOR, 0, nullptr);
+    UINT en2 = multiN > 0 ? MF_STRING : (MF_STRING | MF_GRAYED);
+    AppendMenuW(subSel, en2, IDM_BATCH_L90, L"左旋转 90°（逆时针，直接改原图）");
+    AppendMenuW(subSel, en2, IDM_BATCH_R90, L"右旋转 90°（顺时针，直接改原图）");
+    AppendMenuW(subSel, en2, IDM_BATCH_FLIPV, L"上下翻转（垂直镜像，直接改原图）");
+    AppendMenuW(subSel, en2, IDM_BATCH_FLIPH, L"左右对称（水平镜像，直接改原图）");
+    AppendMenuW(subSel, en2, IDM_BATCH_JOIN, L"拼图（拼成一张 PNG）");
+    AppendMenuW(subSel, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(subSel, en2, IDM_BATCH_EXT, L"批量改扩展名…");
+    AppendMenuW(subSel, en2, IDM_BATCH_PREFIX, L"批量加前缀…");
+    AppendMenuW(subSel, en2, IDM_BATCH_SUFFIX, L"批量加后缀…");
+    AppendMenuW(subBatch, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(subBatch, MF_POPUP, (UINT_PTR)subSel, batchTitle);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subBatch, L"批量处理（重命名 / 转格式 / 旋转 / 拼图）");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g.viewMode ? MF_CHECKED : 0), IDM_3PANE, L"三栏模式（目录树 + 缩略图）");
     AppendMenuW(m, MF_STRING, IDM_PREV, L"上一张");
@@ -3297,12 +4205,39 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_STRING, IDM_REFRESH, L"刷新（重扫当前目录 / 压缩包）");
     AppendMenuW(m, MF_STRING, IDM_ORGANIZE, L"按作者整理…（「作者 漫画名」→ 作者\\原名）");
     AppendMenuW(m, MF_STRING, IDM_ORGSET, L"归类模式设置…（分隔符 / 组内命名）");
-    AppendMenuW(m, MF_STRING | (g.continueNext ? MF_CHECKED : 0), IDM_CONT, L"读完自动接下本");
+    AppendMenuW(m, MF_STRING | (g.continueNext ? MF_CHECKED : 0), IDM_CONT, L"漫画模式：读完自动接下一个文件夹");
+    AppendMenuW(m, MF_STRING, IDM_NEXTBOOK, L"直接打开下一本（同目录下一项）");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g.rememberLast ? MF_CHECKED : 0), IDM_STARTMEM, L"启动：沿用上次的目录和窗口大小");
+    {
+        std::wstring def = g.startDir.empty() ? KnownDir(FOLDERID_Documents) : g.startDir;
+        std::wstring lab = L"设置默认启动目录…（现在：" + (def.empty() ? std::wstring(L"文档") : def) + L"）";
+        AppendMenuW(m, MF_STRING, IDM_SETSTART, lab.c_str());
+    }
+    AppendMenuW(m, MF_STRING | (g.showHidden ? MF_CHECKED : 0), IDM_HIDDEN, L"显示隐藏文件和隐藏文件夹");
+    HMENU subTh = CreatePopupMenu();
+    int thf = g.thumbFit;
+    if (thf < 0 || thf > 3) thf = 3;
+    AppendMenuW(subTh, MF_STRING | (thf == 0 ? MF_CHECKED : 0), IDM_THFIT0, L"适应窗口（整张等比塞进格子，留白）");
+    AppendMenuW(subTh, MF_STRING | (thf == 1 ? MF_CHECKED : 0), IDM_THFIT1, L"保持原图比例（小图按像素显示，不放大）");
+    AppendMenuW(subTh, MF_STRING | (thf == 2 ? MF_CHECKED : 0), IDM_THFIT2, L"保持窗口宽度（宽度铺满，高的部分裁掉）");
+    AppendMenuW(subTh, MF_STRING | (thf == 3 ? MF_CHECKED : 0), IDM_THFIT3, L"保持最佳宽高比（完整显示，过小则铺满）");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subTh, L"缩略图显示方式");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_ZOOM_IN, L"放大");
     AppendMenuW(m, MF_STRING, IDM_ZOOM_OUT, L"缩小");
     AppendMenuW(m, MF_STRING | (g.mode == 0 ? MF_CHECKED : 0), IDM_FIT, L"适应窗口");
     AppendMenuW(m, MF_STRING | (g.mode == 1 ? MF_CHECKED : 0), IDM_FIXW, L"固定图片宽度");
+    AppendMenuW(m, MF_STRING | (g.mode == 3 ? MF_CHECKED : 0), IDM_UNIW, L"统一宽度（全本同宽，大图缩到最窄那张）");
+    AppendMenuW(m, MF_STRING, IDM_ACTUAL, L"原始大小 1:1（按像素看）");
+    AppendMenuW(m, MF_STRING | (g.magnifyOn ? MF_CHECKED : 0), IDM_MAGNI, L"放大镜（跟随光标）");
+    HMENU subMag = CreatePopupMenu();
+    AppendMenuW(subMag, MF_STRING | (g.magZoom == 15 ? MF_CHECKED : 0), IDM_MAGZ15, L"1.5 倍");
+    AppendMenuW(subMag, MF_STRING | (g.magZoom == 20 ? MF_CHECKED : 0), IDM_MAGZ20, L"2 倍");
+    AppendMenuW(subMag, MF_STRING | (g.magZoom == 30 ? MF_CHECKED : 0), IDM_MAGZ30, L"3 倍");
+    AppendMenuW(subMag, MF_STRING | (g.magZoom == 40 ? MF_CHECKED : 0), IDM_MAGZ40, L"4 倍");
+    AppendMenuW(subMag, MF_STRING | (g.magZoom == 60 ? MF_CHECKED : 0), IDM_MAGZ60, L"6 倍");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subMag, L"放大镜倍数");
     AppendMenuW(m, MF_STRING, IDM_ZOOM_RESET, L"恢复 100%（Ctrl+滚轮可自由缩放）");
 
     HMENU subB = CreatePopupMenu();
@@ -3319,6 +4254,14 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(subG, MF_STRING | (g.pageGap == 24 ? MF_CHECKED : 0), IDM_GAP24, L"很大（24 像素）");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subG, L"图间距");
 
+    HMENU subS = CreatePopupMenu();
+    AppendMenuW(subS, MF_STRING | (g.sortMode == 0 ? MF_CHECKED : 0), IDM_SORT_NAME_ASC, L"名字升序（1→9、A→Z）");
+    AppendMenuW(subS, MF_STRING | (g.sortMode == 1 ? MF_CHECKED : 0), IDM_SORT_NAME_DESC, L"名字降序（9→1、Z→A）");
+    AppendMenuW(subS, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(subS, MF_STRING | (g.sortMode == 2 ? MF_CHECKED : 0), IDM_SORT_TIME_ASC, L"修改时间升序（旧→新）");
+    AppendMenuW(subS, MF_STRING | (g.sortMode == 3 ? MF_CHECKED : 0), IDM_SORT_TIME_DESC, L"修改时间降序（新→旧）");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subS, L"排序");
+
     AppendMenuW(m, MF_STRING | (g.autoExif ? MF_CHECKED : 0), IDM_EXIF, L"自动纠正方向（EXIF）");
 
     HMENU subF = CreatePopupMenu();
@@ -3334,11 +4277,14 @@ static void ShowMenu(HWND hwnd) {
     DestroyMenu(m);
 }
 
-// 缩略图上右键：只针对这一页的小菜单
+// 缩略图上右键：本页小菜单 + 直接给出「选中图片」的批量入口（不用再钻进更多菜单里找）
 static void ShowPageMenu(HWND hwnd, int sx, int sy) {
     int idx = (g.selIndex >= 0) ? g.selIndex : TopPageIndex();
-    wchar_t title[80];
-    if (idx >= 0 && idx < (int)g.pages.size())
+    int multiN = MultiCount();
+    wchar_t title[128];
+    if (multiN > 0)
+        swprintf(title, 128, L"已选中 %d 张（共 %d 页）", multiN, (int)g.pages.size());
+    else if (idx >= 0 && idx < (int)g.pages.size())
         swprintf(title, 80, L"第 %d 页", idx + 1);
     else
         wcscpy(title, L"本页");
@@ -3347,11 +4293,42 @@ static void ShowPageMenu(HWND hwnd, int sx, int sy) {
     AppendMenuW(m, MF_STRING | MF_DISABLED, 0, title);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     std::wstring s;
-    s = L"本页左转 90°（逆时针）"; AppendMenuW(m, MF_STRING, IDM_ROT_L, s.c_str());
-    s = L"本页右转 90°（顺时针）"; AppendMenuW(m, MF_STRING, IDM_ROT_R, s.c_str());
-    s = L"本页转回 0°";               AppendMenuW(m, MF_STRING, IDM_ROT_RESET, s.c_str());
+    // 这一组只改「当前这一页的显示方向」，不到磁盘
+    s = L"仅本页：左转 90°（逆时针，只改显示）"; AppendMenuW(m, MF_STRING, IDM_ROT_L, s.c_str());
+    s = L"仅本页：右转 90°（顺时针，只改显示）"; AppendMenuW(m, MF_STRING, IDM_ROT_R, s.c_str());
+    s = L"仅本页：转回 0°";                       AppendMenuW(m, MF_STRING, IDM_ROT_RESET, s.c_str());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    // 这一组是批量、直接写回原文件：必须先勾选，没勾选就置灰，避免误以为点了没反应
+    wchar_t selTitle[128];
+    if (multiN > 0) swprintf(selTitle, 128, L"选中 %d 张：直接改原图（左转 / 右转 / 翻转 / 拼图）", multiN);
+    else swprintf(selTitle, 128, L"批量改原图（先在缩略图上 Ctrl / Shift 勾选，未勾选不可用）");
+    HMENU subSel = CreatePopupMenu();
+    UINT en = multiN > 0 ? MF_STRING : (MF_STRING | MF_GRAYED);
+    AppendMenuW(subSel, en, IDM_BATCH_L90, L"左旋转 90°（逆时针）");
+    AppendMenuW(subSel, en, IDM_BATCH_R90, L"右旋转 90°（顺时针）");
+    AppendMenuW(subSel, en, IDM_BATCH_FLIPV, L"上下翻转（垂直镜像）");
+    AppendMenuW(subSel, en, IDM_BATCH_FLIPH, L"左右对称（水平镜像）");
+    AppendMenuW(subSel, en, IDM_BATCH_JOIN, L"拼图（拼成一张 PNG）");
+    AppendMenuW(subSel, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(subSel, en, IDM_BATCH_EXT, L"改扩展名…");
+    AppendMenuW(subSel, en, IDM_BATCH_PREFIX, L"加前缀…");
+    AppendMenuW(subSel, en, IDM_BATCH_SUFFIX, L"加后缀…");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subSel, selTitle);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_MULTI_ALL, L"全选（Ctrl+A）");
+    AppendMenuW(m, MF_STRING, IDM_MULTI_NONE, L"取消选择");
+    AppendMenuW(m, MF_STRING, IDM_MULTI_INV, L"反选");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     s = L"刷新（重扫当前目录 / 压缩包）"; AppendMenuW(m, MF_STRING, IDM_REFRESH, s.c_str());
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    // 缩略图里直接切排序：名字 / 修改时间，各升各降
+    HMENU subS = CreatePopupMenu();
+    AppendMenuW(subS, MF_STRING | (g.sortMode == 0 ? MF_CHECKED : 0), IDM_SORT_NAME_ASC, L"名字升序（1→9、A→Z）");
+    AppendMenuW(subS, MF_STRING | (g.sortMode == 1 ? MF_CHECKED : 0), IDM_SORT_NAME_DESC, L"名字降序（9→1、Z→A）");
+    AppendMenuW(subS, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(subS, MF_STRING | (g.sortMode == 2 ? MF_CHECKED : 0), IDM_SORT_TIME_ASC, L"修改时间升序（旧→新）");
+    AppendMenuW(subS, MF_STRING | (g.sortMode == 3 ? MF_CHECKED : 0), IDM_SORT_TIME_DESC, L"修改时间降序（新→旧）");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subS, L"排序");
     s = L"更多菜单…";                 AppendMenuW(m, MF_STRING, IDM_FULLMENU, s.c_str());
     TrackPopupMenu(m, TPM_RIGHTBUTTON, sx, sy, 0, hwnd, nullptr);
     DestroyMenu(m);
@@ -3461,8 +4438,633 @@ static void RotateAllReset() {
     GotoPage(idx);
 }
 
+// ---------------------------------------------------------------- 批量处理
+// ---------------------------------------------------------------- webp 写回
+// 用户整本漫画多是 webp：以前批量改图只认 jpg/png，webp 全被「跳过」，
+// 看起来就像「点了没反应」。这里用自带 libwebp 直接编码回 webp。
+static bool WebpEncodeToFile(const std::wstring& path, Dib& d, int quality) {
+    if (!d.hbm || !d.bits || d.w <= 0 || d.h <= 0) return false;
+    unsigned char* out = nullptr;
+    size_t outN = WebPEncodeBGRA((const unsigned char*)d.bits, d.w, d.h, d.w * 4,
+                                 (float)quality, &out);
+    if (!out || outN == 0) {
+        // 有损编码失败就退回无损（体积大些，但至少不丢内容）
+        outN = WebPEncodeLosslessBGRA((const unsigned char*)d.bits, d.w, d.h, d.w * 4, &out);
+    }
+    if (!out || outN == 0) return false;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool ok = false;
+    if (h != INVALID_HANDLE_VALUE) {
+        size_t wrote = 0;
+        while (wrote < outN) {
+            DWORD chunk = (DWORD)((outN - wrote) > 0x10000000 ? 0x10000000 : (outN - wrote));
+            DWORD wr = 0;
+            if (!WriteFile(h, out + wrote, chunk, &wr, nullptr) || wr == 0) break;
+            wrote += wr;
+        }
+        ok = (wrote == outN);
+        CloseHandle(h);
+        if (!ok) DeleteFileW(path.c_str());
+    }
+    WebPFree(out);
+    return ok;
+}
+
+static bool WicEncodeImage(const std::wstring& path, Dib& d, bool jpeg, int quality) {
+    if (!g_wic || !d.hbm || !d.bits || d.w <= 0 || d.h <= 0) return false;
+    Com<IWICStream> st;
+    if (FAILED(g_wic->CreateStream(&st))) return false;
+    if (FAILED(st->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) return false;
+    Com<IWICBitmapEncoder> enc;
+    if (FAILED(g_wic->CreateEncoder(jpeg ? GUID_ContainerFormatJpeg : GUID_ContainerFormatPng,
+                                   nullptr, &enc))) return false;
+    if (FAILED(enc->Initialize(st, WICBitmapEncoderNoCache))) return false;
+    Com<IWICBitmapFrameEncode> fr;
+    IPropertyBag2* props = nullptr;
+    if (FAILED(enc->CreateNewFrame(&fr, &props))) return false;
+    if (FAILED(fr->Initialize(props))) {
+        if (props) props->Release();
+        return false;
+    }
+    if (props) {
+        if (jpeg && quality > 0) {
+            PROPBAG2 pb;
+            ZeroMemory(&pb, sizeof(pb));
+            pb.pstrName = (LPOLESTR)L"ImageQualityLevel";
+            VARIANT v;
+            VariantInit(&v);
+            v.vt = VT_R4;
+            v.fltVal = (float)quality / 100.0f;
+            props->Write(1, &pb, &v);
+            VariantClear(&v);
+        }
+        props->Release();
+    }
+    Com<IWICBitmap> bmp;
+    if (FAILED(g_wic->CreateBitmapFromMemory((UINT)d.w, (UINT)d.h, GUID_WICPixelFormat32bppBGRA,
+                                            (UINT)(d.w * 4), (UINT)((size_t)d.w * d.h * 4),
+                                            (BYTE*)d.bits, &bmp))) return false;
+    Com<IWICFormatConverter> cv;
+    if (FAILED(g_wic->CreateFormatConverter(&cv))) return false;
+    if (FAILED(cv->Initialize(bmp, GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone,
+                              nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+    if (FAILED(fr->SetSize((UINT)d.w, (UINT)d.h))) return false;
+    WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+    fr->SetPixelFormat(&pf);
+    WICRect rc = { 0, 0, d.w, d.h };
+    if (FAILED(fr->WriteSource(cv, &rc))) return false;
+    if (FAILED(fr->Commit())) return false;
+    return SUCCEEDED(enc->Commit());
+}
+
+static std::wstring UniqueOutPath(const std::wstring& dir, const std::wstring& stem, const wchar_t* ext) {
+    for (int k = 0; k < 2000; k++) {
+        wchar_t b[600];
+        if (k == 0) swprintf(b, 600, L"%ls.%ls", stem.c_str(), ext);
+        else swprintf(b, 600, L"%ls_%d.%ls", stem.c_str(), k + 1, ext);
+        std::wstring p = Join(dir, b);
+        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return p;
+    }
+    return L"";
+}
+
+static void PumpUi(HWND hwnd, const wchar_t* text) {
+    SetWindowTextW(hwnd, text);
+    MSG msg;
+    for (int k = 0; k < 8 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); k++) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static void BatchConvert(HWND hwnd, bool jpeg) {
+    if (g.sources.empty() || g.pages.empty()) return;
+    Source s = g.sources[g.curSrc];
+    std::wstring outDir;
+    if (s.kind == 1) {
+        std::wstring nm = StemOf(s.origin) + L"_converted";
+        outDir = Join(DirNameOf(s.origin), nm.c_str());
+    } else {
+        outDir = Join(s.path, L"converted");
+    }
+    if (!CreateDirectoryW(outDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+        MessageBoxW(hwnd, L"建不了输出目录（可能没有写权限）。", L"批量转格式", MB_ICONWARNING);
+        return;
+    }
+    const wchar_t* extName = jpeg ? L"jpg" : L"png";
+    wchar_t titleSave[512];
+    GetWindowTextW(hwnd, titleSave, 512);
+    int total = (int)g.pages.size();
+    int doneN = 0, failN = 0;
+    wchar_t buf[256];
+    for (int i = 0; i < total; i++) {
+        Page& p = g.pages[i];
+        if (i % 16 == 0) {
+            swprintf(buf, 256, L"批量转 %ls：%d / %d", extName, i, total);
+            PumpUi(hwnd, buf);
+        }
+        std::wstring base = p.name;
+        size_t cut = base.find_last_of(L"/\\");
+        if (cut != std::wstring::npos) base = base.substr(cut + 1);
+        std::wstring stem = StemOf(base);
+        if (stem.empty()) stem = L"img";
+        Dib d;
+        if (!DecodePage(p, 0, g.autoExif ? p.orientation : 1, -1, d)) { failN++; continue; }
+        std::wstring target = UniqueOutPath(outDir, stem, extName);
+        if (!target.empty() && WicEncodeImage(target, d, jpeg, 92)) doneN++;
+        else failN++;
+        d.Free();
+    }
+    SetWindowTextW(hwnd, titleSave);
+    swprintf(buf, 256, L"转完 %d 张，失败 %d 张。\n输出目录：\n%ls", doneN, failN, outDir.c_str());
+    MessageBoxW(hwnd, buf, jpeg ? L"批量转 JPEG" : L"批量转 PNG", MB_ICONINFORMATION);
+}
+
+// style 0 = 目录名_001；style 1 = 纯序号 001（保留原扩展名）
+static void BatchRename(HWND hwnd, int style) {
+    if (g.sources.empty()) return;
+    Source s = g.sources[g.curSrc];
+    if (s.kind != 0) {
+        MessageBoxW(hwnd, L"压缩包里的条目不能改名，先把包解压出来再重命名。", L"批量重命名", MB_ICONWARNING);
+        return;
+    }
+    std::vector<std::wstring> names;
+    if (!ListImageNames(s.path, names) || names.empty()) {
+        MessageBoxW(hwnd, L"这个目录里没有可改名的图片。", L"批量重命名", MB_ICONINFORMATION);
+        return;
+    }
+    std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) {
+        bool fa = IsFinalName(a), fb = IsFinalName(b);
+        if (fa != fb) return !fa;
+        return NaturalCmp(a, b) < 0;
+    });
+    std::wstring dirName = FileNameOf(s.path);
+    if (dirName.empty()) dirName = L"img";
+    int digits = 3;
+    if (names.size() >= 1000) digits = 4;
+    std::vector<std::wstring> targets;
+    targets.reserve(names.size());
+    for (size_t i = 0; i < names.size(); i++) {
+        wchar_t num[16];
+        swprintf(num, 16, L"%0*d", digits, (int)(i + 1));
+        std::wstring ext = LowerExt(names[i]);
+        std::wstring nn = (style == 0) ? (dirName + L"_" + std::wstring(num))
+                                       : std::wstring(num);
+        if (!ext.empty()) nn += L"." + ext;
+        targets.push_back(nn);
+    }
+    bool same = true;
+    for (size_t i = 0; i < names.size(); i++)
+        if (names[i] != targets[i]) { same = false; break; }
+    if (same) {
+        MessageBoxW(hwnd, L"名字已经是这套规则了，不用改。", L"批量重命名", MB_ICONINFORMATION);
+        return;
+    }
+    // 目标名不能撞上目录里没参与改名的文件
+    std::set<std::wstring> involved;
+    for (size_t i = 0; i < names.size(); i++) involved.insert(names[i]);
+    for (size_t i = 0; i < targets.size(); i++) {
+        if (GetFileAttributesW(Join(s.path, targets[i].c_str()).c_str()) != INVALID_FILE_ATTRIBUTES &&
+            !involved.count(targets[i])) {
+            std::wstring msg = L"目录里已经有 " + targets[i] + L"，为了不覆盖，先停下。";
+            MessageBoxW(hwnd, msg.c_str(), L"批量重命名", MB_ICONWARNING);
+            return;
+        }
+    }
+    wchar_t head[512];
+    swprintf(head, 512, L"把 %d 张图改名成：\n  %ls\n  %ls\n  %ls\n…\n（原名不保留，改完不自动撤销，继续？）",
+             (int)names.size(), targets[0].c_str(),
+             targets.size() > 1 ? targets[1].c_str() : L"",
+             targets.size() > 2 ? targets[2].c_str() : L"");
+    if (MessageBoxW(hwnd, head, L"批量重命名", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+
+    // 两段式：先全改成临时名，避免互相占用
+    int failN = 0;
+    std::vector<std::wstring> tmps(names.size());
+    for (size_t i = 0; i < names.size(); i++) {
+        std::wstring ext = LowerExt(names[i]);
+        wchar_t t[64];
+        swprintf(t, 64, L"__rn_tmp_%d", (int)i);
+        std::wstring tn = std::wstring(t);
+        if (!ext.empty()) tn += L"." + ext;
+        std::wstring from = Join(s.path, names[i].c_str()), to = Join(s.path, tn.c_str());
+        if (MoveFileW(from.c_str(), to.c_str())) tmps[i] = tn;
+        else { tmps[i] = L""; failN++; }
+    }
+    for (size_t i = 0; i < names.size(); i++) {
+        if (tmps[i].empty()) continue;
+        std::wstring from = Join(s.path, tmps[i].c_str()), to = Join(s.path, targets[i].c_str());
+        if (!MoveFileW(from.c_str(), to.c_str())) failN++;
+    }
+    RefreshCurrent();
+    wchar_t doneMsg[256];
+    swprintf(doneMsg, 256, L"改完 %d 张，失败 %d 张。", (int)names.size() - failN, failN);
+    MessageBoxW(hwnd, doneMsg, L"批量重命名", MB_ICONINFORMATION);
+}
+
+// ---------------------------------------------------------------- 批量改图（旋转 / 镜像 / 拼图）
+// 直接动像素：源和目标都是 32bpp BGRA、行序自上而下，纯内存搬运，不依赖 WIC
+static bool MakeDibRotated(const Dib& s, int quad, Dib& out) {
+    if (!s.bits || s.w <= 0 || s.h <= 0) return false;
+    int w = s.w, h = s.h;
+    bool swap = (quad & 1) != 0;                     // 90 / 270 度要换宽高
+    int ow2 = swap ? h : w, oh2 = swap ? w : h;
+    Dib tmp = MakeDib(ow2, oh2);
+    if (!tmp.bits) return false;
+    out.TakeFrom(tmp);    const unsigned* sp = (const unsigned*)s.bits;
+    unsigned* dp = (unsigned*)out.bits;
+    if (quad == 2) {                                  // 180 度
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                dp[(h - 1 - y) * w + (w - 1 - x)] = sp[y * w + x];
+    } else if (quad == 1) {                           // 顺时针 90（右转）：(x,y) → (h-1-y, x)
+        int ow = h;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                dp[x * ow + (h - 1 - y)] = sp[y * w + x];
+    } else {                                          // 逆时针 90（左转）：(x,y) → (y, w-1-x)
+        int ow = h;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                dp[(w - 1 - x) * ow + y] = sp[y * w + x];
+    }
+    return true;
+}
+
+static bool MakeDibMirror(const Dib& s, bool vertical, Dib& out) {
+    if (!s.bits || s.w <= 0 || s.h <= 0) return false;
+    int w = s.w, h = s.h;
+    Dib tmp = MakeDib(w, h);
+    if (!tmp.bits) return false;
+    out.TakeFrom(tmp);
+    const unsigned* sp = (const unsigned*)s.bits;
+    unsigned* dp = (unsigned*)out.bits;
+    for (int y = 0; y < h; y++) {
+        int sy = vertical ? (h - 1 - y) : y;          // 上下翻转 = 沿水平轴镜像
+        for (int x = 0; x < w; x++) {
+            int sx = vertical ? x : (w - 1 - x);      // 左右对称 = 沿竖直轴镜像
+            dp[y * w + x] = sp[sy * w + sx];
+        }
+    }
+    return true;
+}
+
+static std::wstring NorExt(std::wstring e) {
+    while (!e.empty() && (e[0] == L'.' || e[0] == L' ')) e.erase(0, 1);
+    while (!e.empty() && e[e.size() - 1] == L' ') e.erase(e.size() - 1);
+    for (size_t i = 0; i < e.size(); i++) e[i] = (wchar_t)towlower(e[i]);
+    return e;
+}
+
+// ---------------------------------------------------------------- 批量改图（后台线程执行）
+// 以前整个「解码 → 旋转 → 编码 → 替换」循环跑在 UI 线程里：3 张 4000×3000 就要 1.3 秒，
+// 几十张时 Windows 直接判「未响应」，右键、菜单全都没反应，用户只能以为程序卡死。
+// 现在改图放工作线程，UI 只轮询进度、更新标题栏，窗口始终保持可重绘。
+struct BatchItem {
+    std::wstring path, name;
+    int orient;
+    int kind;          // 0=jpg 1=png 2=webp
+};
+static std::mutex g_bpM;
+static std::vector<BatchItem> g_bpItems;
+static std::atomic<int> g_bpDone(0), g_bpOkN(0), g_bpFailN(0);
+static std::atomic<bool> g_bpFinish(false);
+static std::atomic<bool> g_bpBusy(false);
+static int g_bpOp = 0;
+static int g_bpTotal = 0, g_bpSkip = 0;              // 本次任务总数 / 预先跳过的张数
+static std::wstring g_bpTitle, g_bpDir;              // 原标题、开始时的目录（收尾时判断要不要刷新）
+
+static DWORD WINAPI BatchPixThread(LPVOID) {
+    // WIC 是 COM 组件，工作线程必须自己初始化，否则每张图都要走跨 apartment 的慢路径
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::vector<BatchItem> items;
+    { std::lock_guard<std::mutex> lk(g_bpM); items = g_bpItems; }
+    int op = g_bpOp;
+    for (size_t k = 0; k < items.size(); k++) {
+        const BatchItem& it = items[k];
+        Page lp;                       // 局部 Page，不碰全局 g.pages（那是 UI 线程的东西）
+        lp.name = it.name;
+        lp.fsPath = it.path;
+        lp.orientation = it.orient;
+        lp.rot = 0;                    // 只按文件原始方向 + EXIF 摆正来算，避免把阅读时手动转的角度重复写进去
+        Dib src;
+        if (!DecodePage(lp, 0, it.orient, -1, src)) {
+            g_bpFailN.fetch_add(1);
+        } else {
+            Dib out;
+            bool okPix = (op == 2 || op == 3)
+                             ? MakeDibMirror(src, op == 2, out)
+                             : MakeDibRotated(src, op == 0 ? 3 : 1, out);
+            bool ok = false;
+            if (okPix && out.hbm) {
+                // 先写同目录临时文件，成功后再原子替换原图；任何一步失败都保住原文件
+                std::wstring tmp = it.path + L".pvtmp";
+                DeleteFileW(tmp.c_str());
+                bool enc = it.kind == 0 ? WicEncodeImage(tmp, out, true, 95)
+                                       : it.kind == 1 ? WicEncodeImage(tmp, out, false, 95)
+                                                      : WebpEncodeToFile(tmp, out, 95);
+                if (enc) {
+                    if (MoveFileExW(tmp.c_str(), it.path.c_str(), MOVEFILE_REPLACE_EXISTING)) ok = true;
+                    else DeleteFileW(tmp.c_str());
+                }
+            }
+            if (ok) g_bpOkN.fetch_add(1); else g_bpFailN.fetch_add(1);
+            out.Free();
+            src.Free();
+        }
+        g_bpDone.store((int)k + 1);
+    }
+    CoUninitialize();
+    g_bpFinish.store(true);
+    // 通知 UI 线程收尾：绝不能在这里碰窗口/全局页表，那些都是主线程的
+    if (g.hwnd) PostMessageW(g.hwnd, WM_APP + 3, 0, 0);
+    return 0;
+}
+
+// op: 0 左转 90，1 右转 90，2 上下翻转，3 左右对称（都是直接写回原文件）
+static void BatchPixels(HWND hwnd, int op) {
+    if (g_bpBusy.load()) {
+        MessageBoxW(hwnd, L"上一批还在后台处理，等它跑完（标题栏有进度）再来一次。", L"批量改图", MB_ICONINFORMATION);
+        return;
+    }
+    if (g.pages.empty() || g.sources.empty()) return;
+    Source s = g.sources[g.curSrc];
+    if (s.kind != 0) {
+        MessageBoxW(hwnd, L"压缩包里的图不能直接改，先解压出来再批量处理。", L"批量改图", MB_ICONWARNING);
+        return;
+    }
+    bool usedAll = false;
+    std::vector<int> t = BatchTargets(&usedAll);
+    if (t.empty()) return;
+    if (usedAll) {
+        // 原地覆盖不可逆，绝不允许「没勾选就整本改一遍」
+        MessageBoxW(hwnd, L"这个操作会覆盖原文件，必须先勾选要处理的图片（Ctrl / Shift 多选）。\n\n没勾选时不会对整本执行。",
+                    L"批量改图", MB_ICONWARNING);
+        return;
+    }
+    const wchar_t* opName = op == 0 ? L"左转 90°" : op == 1 ? L"右转 90°" : op == 2 ? L"上下翻转" : L"左右对称";
+    wchar_t ask[512];
+    swprintf(ask, 512, L"对 %d 张图做「%ls」，结果直接写回原文件（先写临时文件再替换，中途出错不会写坏原图）。\n\n"
+                       L"这是覆盖操作，原图会被改掉，建议先备份。继续？",
+             (int)t.size(), opName);
+    if (MessageBoxW(hwnd, ask, L"批量改图", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+
+    // 先在工作线程外把任务表排好：格式判断、EXIF 方向都只读全局状态，绝不能让工作线程碰 g.pages
+    std::vector<BatchItem> items;
+    int preSkip = 0;
+    for (size_t k = 0; k < t.size(); k++) {
+        int i = t[k];
+        if (i < 0 || i >= (int)g.pages.size()) { preSkip++; continue; }
+        Page& p = g.pages[i];
+        if (p.zipIdx >= 0) { preSkip++; continue; }
+        std::wstring base = p.name;
+        size_t cut = base.find_last_of(L"/\\");
+        if (cut != std::wstring::npos) base = base.substr(cut + 1);
+        std::wstring ext = LowerExt(base);
+        int kind = -1;
+        if (ext == L"jpg" || ext == L"jpeg") kind = 0;
+        else if (ext == L"png") kind = 1;
+        else if (ext == L"webp") kind = 2;
+        if (kind < 0) { preSkip++; continue; }   // gif / bmp / tif 原地写不回同格式，跳过
+        BatchItem it;
+        it.path = p.fsPath;
+        it.name = p.name;
+        it.orient = g.autoExif ? p.orientation : 1;
+        it.kind = kind;
+        items.push_back(it);
+    }
+    if (items.empty()) {
+        MessageBoxW(hwnd, L"选中的图里没有能原地保存的（jpg / png / webp 可以直接写回原文件）。", L"批量改图", MB_ICONWARNING);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_bpM);
+        g_bpItems = items;
+    }
+    g_bpOp = op;
+    g_bpDone.store(0); g_bpOkN.store(0); g_bpFailN.store(0);
+    g_bpFinish.store(false);
+    g_bpBusy.store(true);
+    g_bpTotal = (int)items.size();
+    g_bpSkip = preSkip;
+    g_bpDir = g.dir;
+    wchar_t titleSave[512];
+    GetWindowTextW(hwnd, titleSave, 512);
+    g_bpTitle = titleSave;
+    HANDLE ht = CreateThread(nullptr, 0, BatchPixThread, nullptr, 0, nullptr);
+    if (ht) CloseHandle(ht);
+    // 关键：立刻返回消息泵，绝不在这里原地等线程。
+    // 以前是 while(!g_bpFinish) 只放行 WM_PAINT 的死等循环，大图里一跑几十秒，
+    // 窗口不处理鼠标/菜单，用户看到的就是「卡死、右键没反应」。
+    // 现在只挂一个 100ms 定时器刷标题进度，图片处理时照样能浏览、能右键（批量项会提示正在处理）。
+    SetTimer(hwnd, 10, 100, nullptr);
+    wchar_t buf[256];
+    swprintf(buf, 256, L"批量处理中 0 / %d …", g_bpTotal);
+    SetWindowTextW(hwnd, buf);
+}
+
+// 批量改扩展名：只改文件名后缀，不动像素内容
+static void BatchChangeExt(HWND hwnd) {
+    if (g.pages.empty() || g.sources.empty()) return;
+    Source s = g.sources[g.curSrc];
+    if (s.kind != 0) {
+        MessageBoxW(hwnd, L"压缩包里的条目不能改名。", L"批量改扩展名", MB_ICONWARNING);
+        return;
+    }
+    bool usedAll = false;
+    std::vector<int> t = BatchTargets(&usedAll);
+    if (t.empty()) return;
+    std::wstring ext;
+    if (!PromptBox(hwnd, L"批量改扩展名", L"新扩展名（不用带点，例如 jpg、png、webp）：", L"jpg", ext)) return;
+    ext = NorExt(ext);
+    if (ext.empty()) return;
+    wchar_t ask[512];
+    swprintf(ask, 512, L"把 %d 张图的扩展名改成 .%ls？\n\n注意：这只改名字，不会真的转换图片格式；"
+                       L"有些程序会因此认不出来。要转格式请用「批量转格式」。",
+             (int)t.size(), ext.c_str());
+    if (MessageBoxW(hwnd, ask, L"批量改扩展名", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+
+    int doneN = 0, skipN = 0, failN = 0;
+    for (size_t k = 0; k < t.size(); k++) {
+        int i = t[k];
+        if (i < 0 || i >= (int)g.pages.size()) continue;
+        Page& p = g.pages[i];
+        if (p.zipIdx >= 0) { failN++; continue; }
+        std::wstring base = p.name;
+        size_t cut = base.find_last_of(L"/\\");
+        std::wstring rel = (cut != std::wstring::npos) ? base.substr(0, cut + 1) : L"";
+        std::wstring nm = (cut != std::wstring::npos) ? base.substr(cut + 1) : base;
+        std::wstring oldExt = LowerExt(nm);
+        if (oldExt == ext) { skipN++; continue; }
+        std::wstring stem = StemOf(nm);
+        std::wstring from = p.fsPath;
+        std::wstring to = Join(DirNameOf(p.fsPath), (stem + L"." + ext).c_str());
+        if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) { skipN++; continue; }
+        if (MoveFileW(from.c_str(), to.c_str())) doneN++; else failN++;
+    }
+    RefreshCurrent();
+    wchar_t buf[256];
+    swprintf(buf, 256, L"改好 %d 张，跳过 %d 张（已是该扩展名或目标重名），失败 %d 张。", doneN, skipN, failN);
+    MessageBoxW(hwnd, buf, L"批量改扩展名", MB_ICONINFORMATION);
+}
+
+// 批量给选中项加前缀 / 后缀（扩展名保留）
+static void BatchAffix(HWND hwnd, bool prefix) {
+    if (g.pages.empty() || g.sources.empty()) return;
+    Source s = g.sources[g.curSrc];
+    if (s.kind != 0) {
+        MessageBoxW(hwnd, L"压缩包里的条目不能改名。", L"批量改文件名", MB_ICONWARNING);
+        return;
+    }
+    bool usedAll = false;
+    std::vector<int> t = BatchTargets(&usedAll);
+    if (t.empty()) return;
+    std::wstring affix;
+    if (!PromptBox(hwnd, prefix ? L"批量加前缀" : L"批量加后缀",
+                   prefix ? L"加在文件名前面的字：" : L"加在文件名后面的字：",
+                   prefix ? L"漫画_" : L"_scan", affix)) return;
+    if (affix.empty()) return;
+
+    int doneN = 0, failN = 0;
+    for (size_t k = 0; k < t.size(); k++) {
+        int i = t[k];
+        if (i < 0 || i >= (int)g.pages.size()) continue;
+        Page& p = g.pages[i];
+        if (p.zipIdx >= 0) { failN++; continue; }
+        std::wstring base = p.name;
+        size_t cut = base.find_last_of(L"/\\");
+        std::wstring nm = (cut != std::wstring::npos) ? base.substr(cut + 1) : base;
+        std::wstring stem = StemOf(nm), ext = LowerExt(nm);
+        std::wstring nn = prefix ? (affix + stem) : (stem + affix);
+        if (!ext.empty()) nn += L"." + ext;
+        std::wstring from = p.fsPath;
+        std::wstring to = Join(DirNameOf(p.fsPath), nn.c_str());
+        if (GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) { failN++; continue; }
+        if (MoveFileW(from.c_str(), to.c_str())) doneN++; else failN++;
+    }
+    RefreshCurrent();
+    wchar_t buf[256];
+    swprintf(buf, 256, L"改好 %d 张，失败 %d 张（重名或没权限）。", doneN, failN);
+    MessageBoxW(hwnd, buf, L"批量改文件名", MB_ICONINFORMATION);
+}
+
+// 拼图：把选中的图按网格拼成一张 PNG，落在当前目录
+static void BatchJoin(HWND hwnd) {
+    if (g.pages.empty() || g.sources.empty()) return;
+    Source s = g.sources[g.curSrc];
+    bool usedAll = false;
+    std::vector<int> t = BatchTargets(&usedAll);
+    if ((int)t.size() < 2) {
+        MessageBoxW(hwnd, L"拼图至少要 2 张：在缩略图栏 Ctrl / Shift 点多选几张再试。", L"拼图", MB_ICONINFORMATION);
+        return;
+    }
+    int cols = 1;
+    while (cols * cols < (int)t.size()) cols++;
+    int rows = ((int)t.size() + cols - 1) / cols;
+    int maxW = 0, maxH = 0;
+    int doneN = 0;
+    wchar_t buf[256];
+
+    // 第一遍：解码所有图，按「单张宽不超过 1200」等比缩放，记下最大格子
+    struct Cell { Dib d; int w, h; };
+    std::vector<Cell> cells(t.size());
+    for (size_t k = 0; k < t.size(); k++) {
+        int i = t[k];
+        if (i < 0 || i >= (int)g.pages.size()) continue;
+        if (k % 6 == 0) { swprintf(buf, 256, L"读图：%d / %d", (int)k, (int)t.size()); PumpUi(hwnd, buf); }
+        Page& p = g.pages[i];
+        Dib src;
+        if (!DecodePage(p, 1200, g.autoExif ? p.orientation : 1, -1, src)) continue;
+        int sw = src.w, sh = src.h;   // 转移前先记尺寸：operator= 会把源清零
+        Cell& c = cells[k];
+        c.d = src;
+        c.w = sw;
+        c.h = sh;
+        if (!c.d.bits) continue;
+        if (c.w > maxW) maxW = c.w;
+        if (c.h > maxH) maxH = c.h;
+        doneN++;
+    }
+    if (doneN < 2 || maxW <= 0 || maxH <= 0) {
+        for (size_t i = 0; i < cells.size(); i++) cells[i].d.Free();
+        MessageBoxW(hwnd, L"能读出来的图不到两张，拼不了。", L"拼图", MB_ICONWARNING);
+        return;
+    }
+    int gap = MulDiv(8, g.dpi, 96);
+    if (gap < 4) gap = 4;
+    int outW = cols * maxW + (cols - 1) * gap;
+    int outH = rows * maxH + (rows - 1) * gap;
+    long long kMaxPix = 60LL * 1000 * 1000;
+    if ((long long)outW * outH > kMaxPix) {
+        double k2 = sqrt((double)kMaxPix / ((double)outW * (double)outH));
+        int nw = (int)(outW * k2), nh = (int)(outH * k2);
+        // 简单起见：整体不缩，靠减少单格尺寸 —— 重新按比例缩一遍
+        int nCellW = (int)(maxW * k2), nCellH = (int)(maxH * k2);
+        if (nCellW < 40) nCellW = 40;
+        if (nCellH < 40) nCellH = 40;
+        maxW = nCellW; maxH = nCellH;
+        outW = cols * maxW + (cols - 1) * gap;
+        outH = rows * maxH + (rows - 1) * gap;
+        (void)nw; (void)nh;
+    }
+
+    Dib out = MakeDib(outW, outH);
+    if (!out.bits) {
+        for (size_t i = 0; i < cells.size(); i++) cells[i].d.Free();
+        MessageBoxW(hwnd, L"拼图太大，内存不够。", L"拼图", MB_ICONWARNING);
+        return;
+    }
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP old = (HBITMAP)SelectObject(dc, out.hbm);
+    HBRUSH bg = CreateSolidBrush(RGB(0xF2, 0xF2, 0xF2));
+    RECT all = { 0, 0, outW, outH };
+    FillRect(dc, &all, bg);
+    DeleteObject(bg);
+    SetStretchBltMode(dc, HALFTONE);
+    SetBrushOrgEx(dc, 0, 0, nullptr);
+    for (size_t k = 0; k < t.size(); k++) {
+        Cell& c = cells[k];
+        if (!c.d.hbm) continue;
+        int col = (int)(k % cols), row = (int)(k / cols);
+        // 每格居中，等比放进格子（不裁不拉伸）
+        double kk = (double)c.w / (double)(c.h > 0 ? c.h : 1);
+        int dw = maxW, dh = (int)(maxW / kk + 0.5);
+        if (dh > maxH) { dh = maxH; dw = (int)(maxH * kk + 0.5); }
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
+        int px = col * (maxW + gap) + (maxW - dw) / 2;
+        int py = row * (maxH + gap) + (maxH - dh) / 2;
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP ob = (HBITMAP)SelectObject(mem, c.d.hbm);
+        StretchBlt(dc, px, py, dw, dh, mem, 0, 0, c.w, c.h, SRCCOPY);
+        SelectObject(mem, ob);
+        DeleteDC(mem);
+    }
+    SelectObject(dc, old);
+    DeleteDC(dc);
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t name[128];
+    swprintf(name, 128, L"拼图_%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay,
+             st.wHour, st.wMinute, st.wSecond);
+    std::wstring outPath = UniqueOutPath(s.path, name, L"png");
+    bool ok = !outPath.empty() && WicEncodeImage(outPath, out, false, 92);
+    out.Free();
+    for (size_t i = 0; i < cells.size(); i++) cells[i].d.Free();
+    if (!ok) {
+        MessageBoxW(hwnd, L"拼图存不下来（没写权限？）。", L"拼图", MB_ICONWARNING);
+        return;
+    }
+    swprintf(buf, 256, L"拼好了 %d 张，%d×%d 网格：\n%ls", doneN, cols, rows, outPath.c_str());
+    MessageBoxW(hwnd, buf, L"拼图", MB_ICONINFORMATION);
+    RefreshCurrent();
+}
+
 static void RefreshCurrent() {
     if (g.sources.empty()) return;
+    DWORD tRef = GetTickCount();
     int top = TopPageIndex();
     std::wstring topName;
     if (top >= 0 && top < (int)g.pages.size()) topName = g.pages[top].name;
@@ -3475,6 +5077,7 @@ static void RefreshCurrent() {
     } else {
         LoadDir(s.path, topName.empty() ? nullptr : &topName);
     }
+    PerfMark("RefreshCurrent(重扫目录)", tRef);
 }
 
 static bool NextSiblingBook(const std::wstring& origin, std::wstring* out, int* kind) {
@@ -3486,7 +5089,7 @@ static bool NextSiblingBook(const std::wstring& origin, std::wstring* out, int* 
     if (h == INVALID_HANDLE_VALUE) return false;
     std::vector<std::wstring> items;
     do {
-        if (fd.cFileName[0] == L'.') continue;
+        if (SkipHiddenEntry(fd)) continue;
         std::wstring n = fd.cFileName;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             if (DirHasFiles(Join(parent, n.c_str()))) items.push_back(n);
@@ -3505,6 +5108,8 @@ static bool NextSiblingBook(const std::wstring& origin, std::wstring* out, int* 
     int at = -1;
     for (size_t i = 0; i < items.size(); i++)
         if (_wcsicmp(items[i].c_str(), self.c_str()) == 0) { at = (int)i; break; }
+    LogL(L"sibling: parent=" + parent + L" self=" + self + L" items=" + std::to_wstring(items.size()) +
+         L" at=" + std::to_wstring(at));
     if (at < 0 || at + 1 >= (int)items.size()) return false;
     std::wstring nxt = Join(parent, items[at + 1].c_str());
     DWORD attr = GetFileAttributesW(nxt.c_str());
@@ -3518,11 +5123,19 @@ static void MaybeAppendNext() {
     if (g.sources.empty() || g.pages.empty()) return;
     if (g.curSrc + 1 < (int)g.sources.size()) return;
     if (g.totalH - (g.scroll + PageAreaH()) > PageAreaH() / 3) return;
+
+    // 这本还有没建出来的页（几百张的大目录只先建 100 页）：先把剩下的读出来，
+    // 否则每次滚到底都会被「续读本目录」抢走，totalH 又被撑大，永远走不到接下一本。
+    if (!g.feedDone) { FeedIfNearEnd(); return; }
     g.appending = true;
 
     std::wstring next;
     int kind = 0;
-    if (!NextSiblingBook(g.sources[g.curSrc].origin, &next, &kind)) { g.appending = false; return; }
+    if (!NextSiblingBook(g.sources[g.curSrc].origin, &next, &kind)) {
+        LogL(L"append: 找不到下一本 origin=" + g.sources[g.curSrc].origin);
+        g.appending = false; return;
+    }
+    LogL(L"append: 下一本=" + next + L" kind=" + std::to_wstring(kind));
 
     std::vector<Page> more;
     int arc = -1;
@@ -3555,21 +5168,34 @@ static void MaybeAppendNext() {
     g.appending = false;
 }
 
+// 手动跳到下一本：不等读完，直接按兄弟目录/压缩包的顺序打开下一项
+static void OpenNextBook() {
+    std::wstring origin;
+    if (g.curSrc >= 0 && g.curSrc < (int)g.sources.size()) origin = g.sources[g.curSrc].origin;
+    if (origin.empty()) origin = g.dir;
+    std::wstring next;
+    int kind = 0;
+    if (!NextSiblingBook(origin, &next, &kind)) {
+        MessageBoxW(g.hwnd, L"这个目录里已经是最后一本了（按名称/时间排序后的下一个不存在）。",
+                    L"下一本", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    OpenPath(next);
+}
+
 // ---------------------------------------------------------------- 对话框
-static void OpenFolderDlg() {
-    // 用 Vista/Win7 都有的 IFileOpenDialog + FOS_PICKFOLDERS：
-    // 和资源管理器一个样，左侧「快速访问 / 此电脑 / 网络」都能用（SHBrowseForFolder 没有这些）
+// 通用「选一个文件夹」：Vista/Win7 都有的 IFileOpenDialog + FOS_PICKFOLDERS，
+// 左侧挂上桌面/下载/文档/图片，起始位置用 startAt（空则用「此电脑」）
+static bool PickFolder(const wchar_t* title, const std::wstring& startAt, std::wstring* out) {
     Com<IFileOpenDialog> dlg;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_IFileOpenDialog, (void**)&dlg)))
-        return;
+        return false;
     DWORD opts = 0;
     if (SUCCEEDED(dlg->GetOptions(&opts))) {
         dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     }
-    dlg->SetTitle(L"选择一个放图片（或压缩包）的文件夹");
-    // 把最常用的几个位置挂到对话框左侧（桌面 / 下载 / 文档 / 图片 / 上次目录），
-    // 免得每次都要从「此电脑」一层层点进去
+    dlg->SetTitle(title);
     {
         const KNOWNFOLDERID* list[4] = { &FOLDERID_Desktop, &FOLDERID_Downloads,
                                          &FOLDERID_Documents, &FOLDERID_Pictures };
@@ -3583,24 +5209,30 @@ static void OpenFolderDlg() {
             }
         }
     }
-    if (!g.rootDir.empty()) {
+    if (!startAt.empty()) {
         Com<IShellItem> folder;
-        if (SUCCEEDED(SHCreateItemFromParsingName(g.rootDir.c_str(), nullptr,
+        if (SUCCEEDED(SHCreateItemFromParsingName(startAt.c_str(), nullptr,
                                                   IID_IShellItem, (void**)&folder)))
             dlg->SetFolder(folder);
     }
-    if (FAILED(dlg->Show(g.hwnd))) return;
+    if (FAILED(dlg->Show(g.hwnd))) return false;
     Com<IShellItem> item;
-    if (FAILED(dlg->GetResult(&item))) return;
+    if (FAILED(dlg->GetResult(&item))) return false;
     wchar_t* p = nullptr;
-    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) || !p) return;
+    if (FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &p)) || !p) return false;
     std::wstring path = p;
     CoTaskMemFree(p);
-    if (!path.empty()) {
-        g.rootDir = path;
-        ExpandAncestors(path);
-        LoadDir(path, nullptr);
-    }
+    if (path.empty()) return false;
+    if (out) *out = path;
+    return true;
+}
+
+static void OpenFolderDlg() {
+    std::wstring path;
+    if (!PickFolder(L"选择一个放图片（或压缩包）的文件夹", g.rootDir, &path)) return;
+    g.rootDir = path;
+    ExpandAncestors(path);
+    LoadDir(path, nullptr);
 }
 
 static void OpenFileDlg() {
@@ -3635,26 +5267,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.clientW = LOWORD(lp);
         g.clientH = HIWORD(lp);
         if (wp != SIZE_MINIMIZED) {
-            if (g.viewMode) {
-                // 正图区至少占客户区一半（且不小于 300 逻辑像素），两栏超出就压右栏
-                int minTree = MulDiv(110, g.dpi, 96);
-                int minThumb = MulDiv(100, g.dpi, 96);
-                int minPage = MulDiv(300, g.dpi, 96);
-                if (g.clientW / 2 > minPage) minPage = g.clientW / 2;
-                int maxLeft = g.clientW - minPage;
-                if (maxLeft < minTree + minThumb) maxLeft = minTree + minThumb;
-                if (g.treeW + g.thumbW > maxLeft) {
-                    int t = maxLeft - g.treeW;
-                    if (t >= minThumb) {
-                        g.thumbW = t;
-                    } else {
-                        g.thumbW = minThumb;
-                        g.treeW = maxLeft - g.thumbW;
-                        if (g.treeW < minTree) g.treeW = minTree;
-                    }
-                    g.treeWUser = g.thumbWUser = true;
-                }
-            }
+            ClampPanes();
             LayoutPages();
             int m = MaxScroll();
             if (g.scroll > m) g.scroll = m;
@@ -3684,8 +5297,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_TIMER:
+        if (wp == 10) {         // 批量改图的进度：只刷标题栏，不阻塞任何消息
+            wchar_t buf[256];
+            swprintf(buf, 256, L"批量处理中 %d / %d …", g_bpDone.load(), g_bpTotal);
+            SetWindowTextW(hwnd, buf);
+            return 0;
+        }
         if (wp == 8) {          // 动画 webp 播放（当前页）
             AnimTick();
+            return 0;
+        }
+        if (wp == 9) {          // 幻灯片翻页
+            SlideTick();
             return 0;
         }
         if (wp == 7) {
@@ -3693,6 +5316,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SyncVisible();
             InvalidateRect(hwnd, nullptr, FALSE);
             if (!ThumbGap()) KillTimer(hwnd, 7);
+            return 0;
+        }
+        if (wp == 6) {          // 缩略图后台铺满：每秒 20 张
+            ThumbFeedTick();
             return 0;
         }
         break;
@@ -3728,6 +5355,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_MOUSEWHEEL: {
+        LogL(L"wheel delta=" + std::to_wstring(GET_WHEEL_DELTA_WPARAM(wp)) + L" scroll=" + std::to_wstring(g.scroll));
         POINT pt;
         pt.x = GET_X_LPARAM(lp);
         pt.y = GET_Y_LPARAM(lp);
@@ -3812,22 +5440,75 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (x < g.treeW + g.thumbW) {
                 int idx = ThumbHitTest(x, y);
                 if (idx >= 0) {
+                    bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (ctrl) {
+                        // Ctrl + 点击：加选 / 取消选中这一格，当前页不变
+                        MultiSet(idx, !MultiGet(idx));
+                        if (g.multiAnchor < 0) g.multiAnchor = idx;
+                        g.selIndex = idx;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    if (shift && g.multiAnchor >= 0) {
+                        // Shift + 点击：从上一次落点连选到这一格
+                        int a = g.multiAnchor, b = idx;
+                        if (a > b) { int t = a; a = b; b = t; }
+                        MultiEnsure();
+                        for (int k = a; k <= b; k++) MultiSet(k, true);
+                        g.selIndex = idx;
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                        return 0;
+                    }
+                    MultiClear();
+                    g.multiAnchor = idx;
                     g.selIndex = idx;
                     GotoPage(idx);
                 }
                 return 0;
             }
         }
+        // 在正图区按住左键拖动 = 拖动滚动（手型光标），松开结束
+        if (y >= 0 && y < PageAreaH() && MaxScroll() > 0) {
+            g.dragPage = 1;
+            g.dragY0 = y;
+            g.dragScroll0 = g.scroll;
+            g.dragMoved = false;
+            SetCapture(hwnd);
+        }
         return 0;
     }
 
     case WM_MOUSEMOVE: {
-        if (g.dragSplit) ApplySplitDrag(GET_X_LPARAM(lp));
+        g.magX = GET_X_LPARAM(lp);
+        g.magY = GET_Y_LPARAM(lp);
+        if (g.dragSplit) { ApplySplitDrag(GET_X_LPARAM(lp)); return 0; }
+        if (g.dragPage) {
+            int dy = GET_Y_LPARAM(lp) - g.dragY0;
+            if (dy > 3 || dy < -3) g.dragMoved = true;
+            if (g.dragMoved) {
+                ScrollTo(g.dragScroll0 - dy);
+                UpdateStatusText();
+                Evict();
+                SyncVisible();
+                MaybeAppendNext();
+            }
+            return 0;
+        }
+        if (g.magnifyOn) RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
         return 0;
     }
 
     case WM_LBUTTONUP: {
-        if (g.dragSplit) EndSplitDrag();
+        if (g.dragSplit) { EndSplitDrag(); return 0; }
+        if (g.dragPage) {
+            g.dragPage = 0;
+            ReleaseCapture();
+            bool moved = g.dragMoved;
+            g.dragMoved = false;
+            if (moved) InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         return 0;
     }
 
@@ -3836,6 +5517,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT cpt;
             GetCursorPos(&cpt);
             ScreenToClient(hwnd, &cpt);
+            if (g.dragPage) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
             if (SplitHitTest(cpt.x, cpt.y)) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
                 return TRUE;
@@ -3846,8 +5531,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONDBLCLK: {
         int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+        // 全屏里再双击 = 关掉看图，回缩略图（ACDSee 里就是双击 Viewer 关闭）
+        if (g.fullscreen) { ToggleFullscreen(); return 0; }
         if (y >= PageAreaH()) return 0;
-        if (g.viewMode && x < g.treeW + g.thumbW) return 0;
+        // 双击缩略图 = 打开这一张看图：切全屏，并把这张定位到缩略图当前位置
+        if (g.viewMode && x < g.treeW + g.thumbW) {
+            int idx = ThumbHitTest(x, y);
+            if (idx >= 0) { g.selIndex = idx; GotoPage(idx); ToggleFullscreen(); }
+            return 0;
+        }
         ToggleViewMode();
         return 0;
     }
@@ -3862,7 +5554,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case VK_END: pos = MaxScroll(); break;
         case VK_DOWN: pos += line; break;
         case VK_UP: pos -= line; break;
-        case VK_ESCAPE: DestroyWindow(hwnd); return 0;
+        case VK_ESCAPE:
+            if (g.fullscreen) { ToggleFullscreen(); return 0; }
+            DestroyWindow(hwnd);
+            return 0;
+        case VK_F11: ToggleFullscreen(); return 0;
+        case 'M': g.magnifyOn = !g.magnifyOn; SaveConfig(); RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW); return 0;
         case 'J': case VK_SPACE: { int t = TopPageIndex(); GotoPage(t + 1); return 0; }
         case 'K': { int t = TopPageIndex(); GotoPage(t > 0 ? t - 1 : 0); return 0; }
         case VK_TAB: ToggleViewMode(); return 0;
@@ -3870,12 +5567,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ']': RotateCurrent(1); return 0;
         case VK_F5: RefreshCurrent(); return 0;
         case VK_F12: DumpBack(); return 0;
+        // 缩略图多选快捷键：Ctrl+A 全选、Ctrl+D 取消选择、Shift+Delete 反选不方便，改用 Alt+I
+        case 'A':
+            if (GetKeyState(VK_CONTROL) & 0x8000) {
+                MultiEnsure();
+                for (int i = 0; i < (int)g.pages.size(); i++) MultiSet(i, true);
+                if (g.selIndex < 0) g.selIndex = 0;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        case 'D':
+            if (GetKeyState(VK_CONTROL) & 0x8000) { MultiClear(); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         default: return DefWindowProcW(hwnd, msg, wp, lp);
         }
         ScrollTo(pos);
         UpdateStatusText();
         Evict();
         SyncVisible();
+        MaybeAppendNext();      // 键盘翻到这本最后（End / PgDn / ↓）也要能接下一本
         return 0;
     }
 
@@ -3929,17 +5640,116 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SyncThumbs();
         return 0;
 
+    case WM_APP + 3: {      // 批量改图的后台线程跑完了：在这里（主线程）收尾
+        KillTimer(hwnd, 10);
+        g_bpBusy.store(false);
+        if (!g_bpTitle.empty()) SetWindowTextW(hwnd, g_bpTitle.c_str());
+        int okN = g_bpOkN.load(), skipN = g_bpSkip, failN = g_bpFailN.load();
+        if (okN > 0) {
+            ClearThumbDb();                 // 原图内容变了，旧缩略图缓存必须作废
+            if (g.dir == g_bpDir) RefreshCurrent();   // 处理期间用户要是切了目录，就别硬拉回来
+            InvalidateRect(hwnd, nullptr, FALSE);
+            UpdateWindow(hwnd);
+        }
+        wchar_t buf[256];
+        swprintf(buf, 256,
+                 L"改完 %d 张（已写回原文件）。\n跳过 %d 张（gif / bmp / tif 不能原地写同格式，压缩包条目也算在内）。\n失败 %d 张。",
+                 okN, skipN, failN);
+        MessageBoxW(hwnd, buf, L"批量改图", MB_ICONINFORMATION);
+        return 0;
+    }
+
     case WM_COMMAND: {
         int id = LOWORD(wp);
         switch (id) {
         case IDM_OPEN_DIR: OpenFolderDlg(); return 0;
         case IDM_OPEN_FILE: OpenFileDlg(); return 0;
+        case IDM_SORT_NAME_ASC:
+        case IDM_SORT_NAME_DESC:
+        case IDM_SORT_TIME_ASC:
+        case IDM_SORT_TIME_DESC: {
+            int sm = (id == IDM_SORT_NAME_ASC) ? 0 : (id == IDM_SORT_NAME_DESC) ? 1
+                     : (id == IDM_SORT_TIME_ASC) ? 2 : 3;
+            if (sm != g.sortMode) {
+                g.sortMode = sm;
+                RefreshCurrent();     // 重扫当前目录 / 压缩包，按新规则排
+                SaveConfig();
+            }
+            return 0;
+        }
         case IDM_3PANE: ToggleViewMode(); return 0;
         case IDM_NEXT: { int t = TopPageIndex(); GotoPage(t + 1); return 0; }
         case IDM_PREV: { int t = TopPageIndex(); GotoPage(t > 0 ? t - 1 : 0); return 0; }
+        case IDM_FULL: ToggleFullscreen(); return 0;
+        case IDM_SLIDE: SetSlideshow(!g.slideshow); return 0;
+        case IDM_SLIDE2:
+        case IDM_SLIDE3:
+        case IDM_SLIDE5:
+        case IDM_SLIDE8: {
+            g.slideMs = (id == IDM_SLIDE2) ? 2000 : (id == IDM_SLIDE3) ? 3000
+                     : (id == IDM_SLIDE5) ? 5000 : 8000;
+            if (g.slideshow) SetSlideshow(true);   // 正在放就按新间隔重开
+            else SaveConfig();
+            return 0;
+        }
+        case IDM_ACTUAL: {
+            g.mode = 2;
+            g.zoomPct = 100;
+            DropDecoded();
+            RelayoutAndRedraw();
+            return 0;
+        }
+        case IDM_MAGNI: {
+            g.magnifyOn = !g.magnifyOn;
+            SaveConfig();
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            return 0;
+        }
+        case IDM_MAGZ15:
+        case IDM_MAGZ20:
+        case IDM_MAGZ30:
+        case IDM_MAGZ40:
+        case IDM_MAGZ60: {
+            g.magZoom = (id == IDM_MAGZ15) ? 15 : (id == IDM_MAGZ20) ? 20 :
+                        (id == IDM_MAGZ30) ? 30 : (id == IDM_MAGZ40) ? 40 : 60;
+            if (!g.magnifyOn) g.magnifyOn = true;
+            SaveConfig();
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            return 0;
+        }
+        case IDM_RENAME0: BatchRename(hwnd, 0); return 0;
+        case IDM_RENAME1: BatchRename(hwnd, 1); return 0;
+        case IDM_MULTI_ALL: {
+            MultiEnsure();
+            for (size_t i = 0; i < g.multi.size(); i++) g.multi[i] = 1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case IDM_MULTI_NONE: {
+            MultiClear();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case IDM_MULTI_INV: {
+            MultiEnsure();
+            for (size_t i = 0; i < g.multi.size(); i++) g.multi[i] = g.multi[i] ? 0 : 1;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case IDM_BATCH_L90: BatchPixels(hwnd, 0); return 0;
+        case IDM_BATCH_R90: BatchPixels(hwnd, 1); return 0;
+        case IDM_BATCH_FLIPV: BatchPixels(hwnd, 2); return 0;
+        case IDM_BATCH_FLIPH: BatchPixels(hwnd, 3); return 0;
+        case IDM_BATCH_JOIN: BatchJoin(hwnd); return 0;
+        case IDM_BATCH_EXT: BatchChangeExt(hwnd); return 0;
+        case IDM_BATCH_PREFIX: BatchAffix(hwnd, true); return 0;
+        case IDM_BATCH_SUFFIX: BatchAffix(hwnd, false); return 0;
+        case IDM_CONV_JPG: BatchConvert(hwnd, true); return 0;
+        case IDM_CONV_PNG: BatchConvert(hwnd, false); return 0;
         case IDM_FIT:
-        case IDM_FIXW: {
-            g.mode = (id == IDM_FIT) ? 0 : 1;
+        case IDM_FIXW:
+        case IDM_UNIW: {
+            g.mode = (id == IDM_FIT) ? 0 : (id == IDM_FIXW) ? 1 : 3;
             if (g.mode == 1 && g.fixedW < 200) g.fixedW = 1400;
             std::unique_lock<std::mutex> lk(g.m);
             for (size_t i = 0; i < g.pages.size(); i++) { g.pages[i].dib.Free(); g.pages[i].decodedW = 0; }
@@ -3970,6 +5780,36 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_ORGANIZE: OrganizeByAuthor(hwnd); return 0;
         case IDM_ORGSET: OrgCfgBox(hwnd); return 0;
         case IDM_CONT: g.continueNext = !g.continueNext; return 0;
+    case IDM_NEXTBOOK: OpenNextBook(); return 0;
+    case IDM_STARTMEM: g.rememberLast = !g.rememberLast; SaveConfig(); return 0;
+    case IDM_SETSTART: {
+        std::wstring def = g.startDir.empty() ? KnownDir(FOLDERID_Documents) : g.startDir;
+        std::wstring picked;
+        if (PickFolder(L"选择每次启动时打开的目录", def, &picked)) {
+            g.startDir = picked;
+            SaveConfig();
+            if (!g.rememberLast) OpenPath(picked);   // 没开「沿用上次」时立刻切过去，看得见效果
+        }
+        return 0;
+    }
+        case IDM_HIDDEN: {
+            g.showHidden = !g.showHidden;
+            BuildTree();            // 目录树跟着变
+            RefreshCurrent();       // 图片列表重扫一遍
+            g.thumbScroll = 0;      // 刷新会沿用"原来顶部那张"，这里强制回到第一张，
+            g.scroll = 0;           // 否则新出现的隐藏文件排在前面被顶出视野，看着像没生效
+            GotoPage(0);
+            return 0;
+        }
+        case IDM_THFIT0:
+        case IDM_THFIT1:
+        case IDM_THFIT2:
+        case IDM_THFIT3: {
+            g.thumbFit = id - IDM_THFIT0;
+            SaveConfig();
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            return 0;
+        }
         case IDM_GAP0:
         case IDM_GAP4:
         case IDM_GAP8:
@@ -4083,27 +5923,53 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)GetStockObject(WHITE_BRUSH);
     wc.lpszClassName = L"ComicViewerCpp";
+    // 三色图标：exe 里 1 号图标资源，大窗口/小窗口各取合适尺寸
+    wc.hIcon = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                 GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0);
+    wc.hIconSm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     RegisterClassExW(&wc);
 
-    int cx = IniInt(L"win", L"cx", 1400);
-    int cy = IniInt(L"win", L"cy", 900);
-    // 窗口固定贴屏幕右侧边界（工作区右沿对齐），宽度/高度沿用配置并钳到屏幕内
+    int cy = IniInt(L"win", L"cy", 0);
+    // 默认停靠主屏工作区右侧：x 一律贴右沿，y 不再读配置，按「已经开了几个同类窗口」纵向错开，
+    // 这样连开几个窗口都能看见，不会叠成一摞。
     RECT wa = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
     if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0))
         wa.right = GetSystemMetrics(SM_CXSCREEN), wa.bottom = GetSystemMetrics(SM_CYSCREEN), wa.left = wa.top = 0;
     int waW = wa.right - wa.left, waH = wa.bottom - wa.top;
-    if (cx < 480) cx = 480;
+    // 「启动沿用上次目录与窗口大小」没开时：宽度固定为工作区 1/5、高度占满工作区，就是右侧一条竖栏。
+    // 开了才读 ini 里存的历史宽度/高度。
+    int cx = g.rememberLast ? IniInt(L"win", L"cw", 0) : 0;
+    if (cx <= 0) cx = waW / 5;
+    if (cx < 360) cx = 360;
     if (cx > waW) cx = waW;
+    if (!g.rememberLast) cy = waH;
     if (cy < 360) cy = 360;
-    if (cy > waH) cy = waH;
-    int x = wa.right - cx;
+    // 高度留出纵向错开的空间（原来满屏时每层错开都会越界被压回顶部，结果叠成一摞）
+    const int STAGGER = 36;
+    const int BOTTOM_MARGIN = 96;
+    if (cy > waH - BOTTOM_MARGIN) cy = waH - BOTTOM_MARGIN;
+    if (!g.rememberLast) cy = waH;      // 默认模式就是满高，不再留底部空档
+    if (cy < 360) cy = 360;
+    int opened = 0;
+    {
+        HWND w = nullptr;
+        while ((w = FindWindowExW(nullptr, w, L"ComicViewerCpp", nullptr)) != nullptr) opened++;
+        if (opened > 64) opened = 0;   // 数量异常就当没有，别算出离谱的位置
+    }
+    int slots = (waH - cy) / STAGGER + 1;   // 这个高度下能错开几档
+    if (slots < 1) slots = 1;
+    if (slots > 8) slots = 8;
+    int k = opened % slots;
+    // 宽度固定成一条竖栏，右沿永远对着工作区右沿；只在纵向按 36px 一档往下错开。
+    int winW = cx;
+    int x = wa.right - winW;
     if (x < wa.left) x = wa.left;
-    int y = IniInt(L"win", L"y", wa.top);
-    if (y == (int)CW_USEDEFAULT || y < wa.top) y = wa.top;
+    int y = wa.top + k * STAGGER;
     if (y + cy > wa.bottom) y = wa.top;
     g.hwnd = CreateWindowExW(0, L"ComicViewerCpp", L"连续看图工具 · C++ 版 v3",
                              WS_OVERLAPPEDWINDOW | WS_VSCROLL,
-                             x, y, cx, cy, nullptr, nullptr, hInst, nullptr);
+                             x, y, winW, cy, nullptr, nullptr, hInst, nullptr);
     if (!g.hwnd) return 1;
 
     ShowWindow(g.hwnd, SW_SHOW);
@@ -4125,13 +5991,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     g.expanded.insert(L"::quick");        // 默认展开"快速访问"和"此电脑"，像资源管理器
     g.expanded.insert(L"::computer");
     if (argc > 1) {
-        OpenPath(argv[1]);
-    } else if (!g.dir.empty()) {
-        DWORD attr = GetFileAttributesW(g.dir.c_str());
-        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
-            ExpandAncestors(g.dir);
-            LoadDir(g.dir, nullptr);
+        OpenPath(argv[1]);                 // 命令行/拖进来的路径优先，和开关无关
+    } else {
+        std::wstring startAt = g.rememberLast ? g.dir : g.startDir;
+        if (!g.rememberLast) g.posDir.clear();   // 不沿用上次，也就不要恢复上次的页
+        if (startAt.empty()) startAt = KnownDir(FOLDERID_Documents);
+        if (startAt.empty()) startAt = L"C:\\";
+        DWORD attr = GetFileAttributesW(startAt.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            // 默认目录被删/改名时退回文档目录，再不行退回 C:\，别开成空白窗口
+            std::wstring doc = KnownDir(FOLDERID_Documents);
+            if (!doc.empty() && GetFileAttributesW(doc.c_str()) != INVALID_FILE_ATTRIBUTES) startAt = doc;
+            else startAt = L"C:\\";
         }
+        ExpandAncestors(startAt);
+        LoadDir(startAt, nullptr);
+        g.rootDir = startAt;
     }
     if (argv) LocalFree(argv);
 

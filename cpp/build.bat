@@ -1,36 +1,37 @@
+chcp 936 >nul
 @echo off
-chcp 65001 >nul
-rem ç”¨ mingw-w64 (posix çº¿ç¨‹æ¨¡å‹, msvcrt è¿è¡Œæ—¶) ç¼–è¯‘è¿ç»­çœ‹å›¾å·¥å…· C++ ç‰ˆ v2
-rem éœ€è¦ PATH é‡Œæœ‰ x86_64-w64-mingw32-g++-posix å’Œ x86_64-w64-mingw32-gcc
 setlocal
 cd /d "%~dp0"
-
-set CXX=x86_64-w64-mingw32-g++-posix
-set CC=x86_64-w64-mingw32-gcc
-where %CXX% >nul 2>nul || (
-  echo [!] æ²¡æ‰¾åˆ° %CXX%ï¼Œæ”¹ä¸‹é¢ä¸¤è¡ŒæŒ‡å‘ä½ çš„ mingw-w64ï¼ˆé¡» posix çº¿ç¨‹æ¨¡å‹ï¼‰
-  set CXX=g++
-  set CC=gcc
-)
-
+rem Èô PATH ÀïÃ»ÓĞ±àÒëÆ÷£¬×Ô¶¯Ê¹ÓÃ±¾»ú±ãĞ¯¹¤¾ßÁ´
+set MINGW=mingw64\bin
+where g++ >nul 2>nul || set PATH=%MINGW%;%PATH%
+set CXX=g++
+set CC=gcc
+set WRC=windres
 if not exist dist mkdir dist
 if not exist build mkdir build
 
-echo [1/2] ç¼–è¯‘ miniz
-%CXX% --version >nul 2>nul || exit /b 1
-%CC% -std=c99 -O2 -c third_party\miniz.c      -o build\miniz.o      || exit /b 1
-%CC% -std=c99 -O2 -c third_party\miniz_tdef.c -o build\miniz_tdef.o || exit /b 1
-%CC% -std=c99 -O2 -c third_party\miniz_tinfl.c -o build\miniz_tinfl.o || exit /b 1
-%CC% -std=c99 -O2 -c third_party\miniz_zip.c  -o build\miniz_zip.o  || exit /b 1
+echo [1/4] ±àÒëÍ¼±ê×ÊÔ´£¨ÈıÉ«Í¼±ê + °æ±¾ĞÅÏ¢£©
+%WRC% --codepage=65001 -I . resources.rc -O coff -o build\app_res.o
+if errorlevel 1 exit /b 1
 
-echo [2/2] ç¼–è¯‘ä¸»ç¨‹åº
-%CXX% -std=c++17 -O2 -municode -mwindows -static -static-libgcc -static-libstdc++ ^
-  -D_WIN32_WINNT=0x0601 main.cpp ^
-  build\miniz.o build\miniz_tdef.o build\miniz_tinfl.o build\miniz_zip.o ^
-  -o "dist\è¿ç»­çœ‹å›¾C++.exe" ^
-  -lwindowscodecs -lole32 -luuid -loleaut32 -lshlwapi -lshell32 -lcomdlg32 -lcomctl32 -lgdi32 -luser32 -lpthread
-if errorlevel 1 (
-  echo [x] ç¼–è¯‘å¤±è´¥
-  exit /b 1
-)
-echo [ok] dist\è¿ç»­çœ‹å›¾C++.exe
+echo [2/4] ±àÒë miniz
+%CC% -std=c99 -O2 -c third_party\miniz.c -o build\miniz.o
+if errorlevel 1 exit /b 1
+%CC% -std=c99 -O2 -c third_party\miniz_tdef.c -o build\miniz_tdef.o
+if errorlevel 1 exit /b 1
+%CC% -std=c99 -O2 -c third_party\miniz_tinfl.c -o build\miniz_tinfl.o
+if errorlevel 1 exit /b 1
+%CC% -std=c99 -O2 -c third_party\miniz_zip.c -o build\miniz_zip.o
+if errorlevel 1 exit /b 1
+
+echo [3/4] ±àÒë²¢Á´½ÓÖ÷³ÌĞò£¨º¬ libwebp ¾²Ì¬¿â£©
+%CXX% -std=c++17 -O2 -municode -mwindows -static -static-libgcc -static-libstdc++ -D_WIN32_WINNT=0x0601 -I third_party\webp main.cpp build\app_res.o build\miniz.o build\miniz_tdef.o build\miniz_tinfl.o build\miniz_zip.o -o "dist\Á¬Ğø¿´Í¼C++.exe" -Lthird_party\webp -lwebpdemux -lwebp -lsharpyuv -lwindowscodecs -lmsimg32 -lole32 -luuid -loleaut32 -lshlwapi -lshell32 -lcomdlg32 -lcomctl32 -lgdi32 -luser32 -lpthread
+if errorlevel 1 goto fail
+
+echo [4/4] Íê³É£ºdist\Á¬Ğø¿´Í¼C++.exe
+exit /b 0
+
+:fail
+echo [x] ±àÒëÊ§°Ü
+exit /b 1
