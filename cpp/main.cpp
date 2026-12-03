@@ -3684,7 +3684,10 @@ static void UpdateStatusText() {
         }
         g.stZoom = b;
     } else {
-        g.stFile = g.dir.empty() ? L"未打开图片" : L"这个位置没有图片";
+        if (g.dir.empty()) g.stFile = L"未打开图片";
+        else if (!g.extras.empty())
+            g.stFile = L"这里没有图片，下面是 " + std::to_wstring(g.extras.size()) + L" 个文件夹 / 压缩包";
+        else g.stFile = L"这个位置没有图片";
         g.stInfo = g.dir;
         g.stPage.clear();
         g.stZoom.clear();
@@ -5986,14 +5989,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     // 整行任意位置都能切换：点一下展开（并加载），再点一下收起，收起后不会换图
                     bool wasExpanded = g.expanded.count(n.path) > 0;
                     ToggleNode(row);
-                    if (n.isGroup) return 0;    // 分组节点（作者 / 快速访问 / 此电脑）只做展开收起
-                    if (!wasExpanded) {
-                        if (DirHasImages(n.path) || !ListArchiveFiles(n.path).empty()) {
-                            g.dir = n.path;
-                            LoadDir(n.path, nullptr);
-                        } else {
-                            NoImagesText(L"这个文件夹没有图片，点左边的箭头继续往下展开");
-                        }
+                    if (n.isGroup) {
+                        ToggleNode(row);    // 分组节点（作者 / 快速访问 / 此电脑）只做展开收起
+                        return 0;
+                    }
+                    // 目录节点：点一下就展开并把它装进右边（已经展开的也照样重新读，
+                    // 不再「点第二下就收起、内容却还停在上一个目录」，那种行为看着就是点了没反应）
+                    if (!wasExpanded) ToggleNode(row);
+                    if (_wcsicmp(n.path.c_str(), g.dir.c_str()) != 0 ||
+                        (g.pages.empty() && g.extras.empty())) {
+                        g.dir = n.path;
+                        LoadDir(n.path, nullptr);
                     }
                     return 0;
                 }
