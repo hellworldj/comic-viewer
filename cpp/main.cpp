@@ -747,6 +747,7 @@ static std::wstring DriveLabel(const std::wstring& root) {
 struct GridExtra {
     std::wstring path, name;
     bool isDir;
+    unsigned long long t;      // 修改时间（100ns），与图片用同一套排序口径
 };
 
 struct Job { int idx; int kind; int targetW; int gen; int band; };  // kind 0=正图 1=缩略图，band<0 整页
@@ -2179,35 +2180,35 @@ static void CollectExtras(const std::wstring& dir, std::vector<GridExtra>& out) 
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
-    std::vector<std::wstring> dirs, arcs;
+    std::vector<GridExtra> dirs, arcs;
     do {
         if (fd.cFileName[0] == L'.' && fd.cFileName[1] == 0) continue;
         if (SkipHiddenEntry(fd)) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
             std::wstring n = fd.cFileName;
             if (n == L"." || n == L"..") continue;
-            dirs.push_back(n);
+            GridExtra x;
+            x.path = Join(dir, n.c_str());
+            x.name = n;
+            x.isDir = true;
+            x.t = ((unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            dirs.push_back(x);
         } else if (IsArchiveName(fd.cFileName)) {
-            arcs.push_back(fd.cFileName);
+            GridExtra x;
+            x.path = Join(dir, fd.cFileName);
+            x.name = fd.cFileName;
+            x.isDir = false;
+            x.t = ((unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            arcs.push_back(x);
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-    std::sort(dirs.begin(), dirs.end(), [](const std::wstring& a, const std::wstring& b) { return NaturalCmp(a, b) < 0; });
-    std::sort(arcs.begin(), arcs.end(), [](const std::wstring& a, const std::wstring& b) { return NaturalCmp(a, b) < 0; });
-    for (size_t i = 0; i < dirs.size(); i++) {
-        GridExtra x;
-        x.path = Join(dir, dirs[i].c_str());
-        x.name = dirs[i];
-        x.isDir = true;
-        out.push_back(x);
-    }
-    for (size_t i = 0; i < arcs.size(); i++) {
-        GridExtra x;
-        x.path = Join(dir, arcs[i].c_str());
-        x.name = arcs[i];
-        x.isDir = false;
-        out.push_back(x);
-    }
+    // 文件夹 / 压缩包也按当前排序规则（名字升/降、修改时间升/降）排，跟图片一致
+    auto less = [](const GridExtra& a, const GridExtra& b) { return NameLessMode(a.name, a.t, b.name, b.t); };
+    std::sort(dirs.begin(), dirs.end(), less);
+    std::sort(arcs.begin(), arcs.end(), less);
+    for (size_t i = 0; i < dirs.size(); i++) out.push_back(dirs[i]);
+    for (size_t i = 0; i < arcs.size(); i++) out.push_back(arcs[i]);
 }
 
 static void MakePage(const std::wstring& dir, const std::wstring& file, const std::wstring& rel, Page& p) {    p.name = rel.empty() ? file : (rel + L"/" + file);
