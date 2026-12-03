@@ -653,6 +653,7 @@ struct Page {
     int orientation;
     bool failed;
     int dispW, dispH, y;
+    int decW, decH;         // 最近一次整页解码出来的真实像素尺寸（用于校准宽高比）
     Dib dib;                // 不分片的整页位图
     int decodedW;
     std::deque<Dib> bands;  // 分片位图
@@ -663,7 +664,7 @@ struct Page {
     Dib thumb;
     bool thumbFailed;
     Page() : zipIdx(-1), zipArc(-1), srcIdx(0), frameIdx(0), rot(0), natW(0), natH(0),
-             orientation(1), failed(false), dispW(0), dispH(0), y(0), decodedW(0),
+             orientation(1), failed(false), dispW(0), dispH(0), y(0), decW(0), decH(0), decodedW(0),
              bandCount(0), bandDispH(0), bandsDone(0), thumbFailed(false) {}
 
     int effW() const { return (rot & 1) ? natH : natW; }
@@ -1439,6 +1440,7 @@ static void WorkerLoop() {
         OpDone(what + (ok ? L" 解码完成" : L" 解码失败"), tDec, 500);
         DiagOp(L"");
 
+        int ratioFix = 0;
         {
             std::unique_lock<std::mutex> lk(g.m);
             if (job.gen == g.gen && job.idx >= 0 && job.idx < (int)g.pages.size()) {
@@ -1465,12 +1467,15 @@ static void WorkerLoop() {
                             if (job.idx < (int)g.pendPage.size()) g.pendPage[job.idx] = 0;
                         }
                     } else {
-                        int dw = d.w;                 // 必须在移动之前取宽，否则被搬空成 0
+                        int dw = d.w, dh = d.h;       // 必须在移动之前取宽高，否则被搬空成 0
                         pg.dib.Free();
                         pg.dib = d;
                         pg.decodedW = ok ? dw : 0;
+                        pg.decW = ok ? dw : 0;
+                        pg.decH = ok ? dh : 0;
                         pg.failed = !ok;
                         if (job.idx < (int)g.pendPage.size()) g.pendPage[job.idx] = 0;
+                        ratioFix = ok;
                     }
                 } else {
                     pg.thumb.Free();
@@ -1484,6 +1489,7 @@ static void WorkerLoop() {
             }
         }
         PostMessageW(g.hwnd, WM_APP + 1, (WPARAM)job.idx, 0);
+        if (ratioFix) PostMessageW(g.hwnd, WM_APP + 4, (WPARAM)job.idx, 0);   // 用真实像素比例重排一次
     }
 }
 
@@ -1632,6 +1638,12 @@ static void LayoutPages() {
             ew = availW;
             eh = (int)((long long)availW * 3 / 4);
         }
+        // 已经解码出整页位图时，以真实像素的宽高比为准：EXIF 头与解码结果对不上时
+        // 再按 natW/natH 算就会把图拉宽或压扁。
+        if (g.mode == 0 && p.bandCount == 0 && p.decW > 0 && p.decH > 0) {
+            ew = p.decW;
+            eh = p.decH;
+        }
         int dw;
         if (g.mode == 2) dw = (int)((long long)ew * g.zoomPct / 100);
         else if (g.mode == 3) dw = uniform;
@@ -1652,6 +1664,12 @@ static void LayoutPages() {
         double k = (double)dw / ew;
         int dh = (int)(eh * k);
         if (dh < 16) dh = 16;
+        if (i == 0) {
+            wchar_t lb[160];
+            swprintf(lb, 160, L"layout mode=%d ew=%d eh=%d dw=%d dh=%d areaW=%d areaH=%d",
+                     g.mode, ew, eh, dw, dh, areaW, PageAreaH());
+            LogL(lb);
+        }
         p.dispW = dw; p.dispH = dh; p.y = y;
 
         int nb = dh > kBandTrigger ? (dh + kBandDispH - 1) / kBandDispH : 0;
@@ -6296,6 +6314,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         InvalidateRect(hwnd, nullptr, FALSE);
         SyncThumbs();
         return 0;
+
+    case WM_APP + 4: {      // 某页解码完成，实际像素宽高比可能和文件头不一致：重新排一次版
+        int keep = g.scroll;
+        LayoutPages();
+        int mx = MaxScroll();
+        g.scroll = keep > mx ? mx : keep;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
 
     case WM_APP + 3: {      // 批量改图的后台线程跑完了：在这里（主线程）收尾
         KillTimer(hwnd, 10);
