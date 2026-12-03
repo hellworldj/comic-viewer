@@ -1637,8 +1637,16 @@ static void LayoutPages() {
         else if (g.mode == 3) dw = uniform;
         else if (g.mode == 1) dw = g.fixedW;
         else {
-            dw = availW;              // 左右各留 gp，0 时图片满宽
+            // 适应窗口：宽和高都要塞得进预览区，且保持原图宽高比（大图缩、小图不放大）
+            dw = availW;
             if (dw > ew) dw = ew;
+            int availH = PageAreaH() - 2 * gp;
+            if (availH < 16) availH = 16;
+            if (eh > 0) {
+                int dwByH = (int)((long long)availH * ew / eh);
+                if (dwByH < 16) dwByH = 16;
+                if (dw > dwByH) dw = dwByH;
+            }
         }
         if (dw < 16) dw = 16;
         double k = (double)dw / ew;
