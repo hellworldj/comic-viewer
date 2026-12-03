@@ -741,6 +741,12 @@ static std::wstring DriveLabel(const std::wstring& root) {
     return name;
 }
 
+// 缩略图网格里排在图片前面的「文件夹 / 压缩包」格子（像资源管理器那样显示）
+struct GridExtra {
+    std::wstring path, name;
+    bool isDir;
+};
+
 struct Job { int idx; int kind; int targetW; int gen; int band; };  // kind 0=正图 1=缩略图，band<0 整页
 
 struct App {
@@ -750,6 +756,7 @@ struct App {
     std::wstring arcLabel;
 
     std::vector<Page> pages;
+    std::vector<GridExtra> extras;   // 缩略图网格里排在最前面的文件夹 / 压缩包
     int totalH, scroll, clientW, clientH, statusH;
 
     int fontLevel, batch;
@@ -1510,9 +1517,12 @@ static int ThumbImgW() {          // 缩略图位图目标宽（缓存 key 也�
     int w = ThumbCellW() - ThumbPad() * 2;
     return w < 32 ? 32 : w;
 }
+static int ExtraCount() { return g.viewMode ? (int)g.extras.size() : 0; }
+static int GridCount() { return ExtraCount() + (int)g.pages.size(); }
 static int ThumbRows() {
     int c = ThumbCols();
-    return ((int)g.pages.size() + c - 1) / c;
+    int n = GridCount();
+    return (n + c - 1) / c;
 }
 static int ThumbImgH() {
     int cellW = ThumbCellW();
@@ -1788,9 +1798,12 @@ static void SyncThumbs() {
     int firstRow = g.thumbScroll / cellH;
     int lastRow = (g.thumbScroll + (PageAreaH() - ThumbBackH())) / cellH + 1;
     if (firstRow < 0) firstRow = 0;
-    int first = firstRow * cols;
-    int last = (lastRow + 1) * cols;
+    int e = ExtraCount();
+    int first = firstRow * cols - e;            // 网格格子号换算成页号（前面的文件夹格子没有缩略图）
+    int last = (lastRow + 1) * cols - e;
+    if (first < 0) first = 0;
     if (last > (int)g.pages.size()) last = (int)g.pages.size();
+    if (last < first) last = first;
     std::unique_lock<std::mutex> lk(g.m);
     g.visThumbFirst = first;
     g.visThumbLast = last;
@@ -1995,8 +2008,80 @@ static bool ListImageNames(const std::wstring& dir, std::vector<std::wstring>& n
     return true;
 }
 
-static void MakePage(const std::wstring& dir, const std::wstring& file, const std::wstring& rel, Page& p) {
-    p.name = rel.empty() ? file : (rel + L"/" + file);
+// 网格格子用的统一大图标：文件夹一律用系统的标准文件夹图标，压缩包用「打包夹」
+// （不用逐个目录向 shell 取，漫画目录里常见 desktop.ini 指到不存在的图标，取出来是个红感叹号）
+static HICON BigStockHIcon(SHSTOCKICONID id) {
+    SHSTOCKICONINFO sii;
+    ZeroMemory(&sii, sizeof(sii));
+    sii.cbSize = sizeof(sii);
+    if (SUCCEEDED(SHGetStockIconInfo(id, SHGSI_ICON | SHGSI_LARGEICON, &sii))) return sii.hIcon;
+    return nullptr;
+}
+static HICON BigFolderHIcon() {
+    static HICON h = BigStockHIcon(SIID_FOLDER);
+    return h;
+}
+static HICON BigArcHIcon() {
+    static HICON h = BigStockHIcon(SIID_STUFFEDFOLDER);
+    return h;
+}
+
+// 网格里文件夹/压缩包格子用的图标：直接向 shell 要一张大图标（自带透明，画的时候不用愁黑底）
+static HICON ShellIconFor(const std::wstring& path) {
+    static std::map<std::wstring, HICON> m;
+    std::map<std::wstring, HICON>::iterator it = m.find(path);
+    if (it != m.end()) return it->second;
+    SHFILEINFOW sfi;
+    ZeroMemory(&sfi, sizeof(sfi));
+    HICON ic = nullptr;
+    DWORD attr = GetFileAttributesW(path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) attr = FILE_ATTRIBUTE_NORMAL;
+    DWORD flags = SHGFI_ICON | SHGFI_LARGEICON;
+    if (attr & FILE_ATTRIBUTE_DIRECTORY) flags |= SHGFI_USEFILEATTRIBUTES;   // 目录只按属性取标准文件夹图标，不逐个向 shell 解析
+    if (SHGetFileInfoW(path.c_str(), attr, &sfi, sizeof(sfi), flags) && sfi.hIcon)
+        ic = sfi.hIcon;
+    m[path] = ic;
+    return ic;
+}
+
+// 缩略图网格里排在最前面的文件夹和压缩包（跟目录树一样遵守「显示隐藏文件」开关）
+static void CollectExtras(const std::wstring& dir, std::vector<GridExtra>& out) {
+    out.clear();
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::vector<std::wstring> dirs, arcs;
+    do {
+        if (fd.cFileName[0] == L'.' && fd.cFileName[1] == 0) continue;
+        if (SkipHiddenEntry(fd)) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            std::wstring n = fd.cFileName;
+            if (n == L"." || n == L"..") continue;
+            dirs.push_back(n);
+        } else if (IsArchiveName(fd.cFileName)) {
+            arcs.push_back(fd.cFileName);
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(dirs.begin(), dirs.end(), [](const std::wstring& a, const std::wstring& b) { return NaturalCmp(a, b) < 0; });
+    std::sort(arcs.begin(), arcs.end(), [](const std::wstring& a, const std::wstring& b) { return NaturalCmp(a, b) < 0; });
+    for (size_t i = 0; i < dirs.size(); i++) {
+        GridExtra x;
+        x.path = Join(dir, dirs[i].c_str());
+        x.name = dirs[i];
+        x.isDir = true;
+        out.push_back(x);
+    }
+    for (size_t i = 0; i < arcs.size(); i++) {
+        GridExtra x;
+        x.path = Join(dir, arcs[i].c_str());
+        x.name = arcs[i];
+        x.isDir = false;
+        out.push_back(x);
+    }
+}
+
+static void MakePage(const std::wstring& dir, const std::wstring& file, const std::wstring& rel, Page& p) {    p.name = rel.empty() ? file : (rel + L"/" + file);
     p.fsPath = Join(dir, file.c_str());
     std::wstring e = LowerExt(file);
     for (size_t k = 0; k < e.size(); k++) e[k] = towupper(e[k]);
@@ -2577,9 +2662,9 @@ static bool ThumbBackHit(int x, int y) {
     return x >= g.treeW && x < g.treeW + g.thumbW;
 }
 
-// 缩略图命中：从坐标算出第几页，落在格子外返回 -1
+// 缩略图命中：从坐标算出第几格（前面是文件夹/压缩包，后面是页），落在格子外返回 -1
 static int ThumbHitTest(int x, int y) {
-    if (!g.viewMode || g.pages.empty()) return -1;
+    if (!g.viewMode || GridCount() == 0) return -1;
     int cellW = ThumbCellW(), cellH = ThumbCellH(), cols = ThumbCols();
     int gap = ThumbGapPx(), pad = ThumbPad();
     int relX = x - g.treeW - pad;
@@ -2592,18 +2677,19 @@ static int ThumbHitTest(int x, int y) {
     int row = (relY + g.thumbScroll) / cellH;
     if (row < 0) return -1;
     int idx = row * cols + col;
-    if (idx < 0 || idx >= (int)g.pages.size()) return -1;
+    if (idx < 0 || idx >= GridCount()) return -1;
     return idx;
 }
 
 // 让某一格滚进可视区（方向键切换时用）
-static void ScrollThumbToIndex(int idx) {
+static void ScrollThumbToIndex(int pageIdx) {
     int rows = ThumbRows(), cols = ThumbCols();
-    if (idx < 0 || rows <= 0 || cols <= 0) return;
+    if (pageIdx < 0 || rows <= 0 || cols <= 0) return;
     int cellH = ThumbCellH();
     int visH = PageAreaH() - ThumbBackH();
     if (visH < cellH) visH = cellH;
-    int row = idx / cols;
+    int cell = pageIdx + ExtraCount();       // 前面还有文件夹/压缩包格子，要跟着挪
+    int row = cell / cols;
     int top = row * cellH, bottom = top + cellH;
     if (top < g.thumbScroll) g.thumbScroll = top;
     else if (bottom > g.thumbScroll + visH) g.thumbScroll = bottom - visH;
@@ -2611,6 +2697,22 @@ static void ScrollThumbToIndex(int idx) {
     if (g.thumbScroll < 0) g.thumbScroll = 0;
     if (g.thumbScroll > m) g.thumbScroll = m;
     SyncThumbs();
+}
+
+// 点中网格里的文件夹 / 压缩包格子：文件夹就进去，压缩包直接读里面
+static void OpenPath(const std::wstring& path);
+static void OpenGridExtra(int idx) {
+    if (idx < 0 || idx >= (int)g.extras.size()) return;
+    std::wstring p = g.extras[idx].path;
+    DiagCrumb(L"缩略图打开 " + p);
+    if (g.extras[idx].isDir) {
+        g.rootDir = p;
+        ExpandAncestors(p);
+        LoadDir(p, nullptr);
+    } else {
+        OpenPath(p);
+    }
+    InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
 static int SplitHitTest(int x, int y) {
@@ -2697,7 +2799,7 @@ static void FeedIfNearEnd() {
     KickThumbs();
     if (g.viewMode) {                  // 缩略图栏跟着当前页走，别让新读的图留在看不见的下方
         int cols = ThumbCols() > 0 ? ThumbCols() : 1;
-        int want = (TopPageIndex() / cols) * ThumbCellH();
+        int want = ((TopPageIndex() + ExtraCount()) / cols) * ThumbCellH();
         int tm = MaxThumbScroll();
         if (want > tm) want = tm;
         if (want < 0) want = 0;
@@ -2802,7 +2904,7 @@ static void AfterLoad(const std::wstring* jumpToName) {
                 _wcsicmp(g.pages[i].fsPath.c_str(), jumpToName->c_str()) == 0) {
                 ScrollTo(g.pages[i].y);
                 if (g.viewMode) {
-                    g.thumbScroll = ((int)i / ThumbCols()) * ThumbCellH();
+                    g.thumbScroll = (((int)i + ExtraCount()) / ThumbCols()) * ThumbCellH();
                     int tm = MaxThumbScroll();
                     if (g.thumbScroll > tm) g.thumbScroll = tm;
                 }
@@ -2854,6 +2956,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     g.rootDir = dir;
     ExpandAncestors(dir);
     g.arcLabel.clear();
+    CollectExtras(dir, g.extras);
     PushSource(0, dir, FileNameOf(dir), dir, -1);
     FeedReset();
     g.feedCurDir = dir;
@@ -2887,6 +2990,12 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
         //  缩略图里突然灌进一堆别的书的图，看着像加载错了。接下一本只在读完当前这本时才发生。）
         g.feedRecursive = false;
         g.feedDone = true;
+        // 但下面的子文件夹和压缩包照旧要在网格里列出来，方便继续往下点
+        if (!g.extras.empty()) {
+            AfterLoad(jumpTo);
+            PerfMark("LoadDir(只有文件夹)", tLoad);
+            return;
+        }
     }
     if (g.pages.empty()) {
         NoImagesText(L"这里没有图片，点左边的文件夹继续往下找");
@@ -2903,6 +3012,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
 static bool LoadZipFile(const std::wstring& path) {
     ClearPages();
     ResetSources();
+    g.extras.clear();
     g.dir = DirNameOf(path);
     g.arcLabel = FileNameOf(path);
     ExpandAncestors(g.dir);
@@ -3061,6 +3171,7 @@ static std::wstring ExtractArchive(const std::wstring& arc, std::wstring* err) {
 static bool LoadExtArchive(const std::wstring& path) {
     ClearPages();
     ResetSources();
+    g.extras.clear();
     std::wstring err;
     std::wstring out = ExtractArchive(path, &err);
     if (out.empty()) {
@@ -3690,7 +3801,7 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
         label = Ellipsize(dc, g.fontSmall, label, w - 2 * ThumbPad());
         DrawTxt(dc, g.fontSmall, RGB(0x1A, 0x4F, 0x8F), x0 + ThumbPad(), y0 + (backH - g.smallPx) / 2, label);
     }
-    if (g.pages.empty()) return;
+    if (GridCount() == 0) return;
 
     int cellW = ThumbCellW(), cellH = ThumbCellH(), cols = ThumbCols();
     int gap = ThumbGapPx(), pad = ThumbPad();
@@ -3705,16 +3816,44 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
     if (lastRow > ThumbRows()) lastRow = ThumbRows();
     int first = firstRow * cols;
     int last = lastRow * cols;
+    int e = ExtraCount();
 
     // 网格只在「返回上级」条以下绘制，免得滚动时半截格子盖住那条
     int savedDC = SaveDC(dc);
     IntersectClipRect(dc, x0, gridTop, x0 + w, y0 + h);
 
-    for (int i = first; i < last && i < (int)g.pages.size(); i++) {
-        Page& p = g.pages[i];
-        int row = i / cols, col = i % cols;
+    for (int cellIdx = first; cellIdx < last && cellIdx < GridCount(); cellIdx++) {
+        int row = cellIdx / cols, col = cellIdx % cols;
         int cx = x0 + pad + col * (cellW + gap);
         int cy = gridTop + row * cellH - g.thumbScroll;
+        // 前面这些格子是文件夹 / 压缩包：画系统图标 + 名字，没有图片缩略图
+        if (cellIdx < e) {
+            GridExtra& ex = g.extras[cellIdx];
+            RECT ec = { cx, cy + 3, cx + cellW, cy + cellH - 3 };
+            HBRUSH eb = CreateSolidBrush(RGB(0xFF, 0xFF, 0xFF));
+            FillRect(dc, &ec, eb);
+            DeleteObject(eb);
+            HICON icon = ex.isDir ? BigFolderHIcon() : BigArcHIcon();
+            if (!icon) icon = ShellIconFor(ex.path);
+            if (icon) {
+                int sz = imgH < 1 ? 1 : imgH;
+                if (sz > imgW) sz = imgW;
+                if (sz > imgH) sz = imgH;
+                int ax = cx + (cellW - sz) / 2, ay = cy + 6 + (imgH - sz) / 2;
+                DrawIconEx(dc, ax, ay, icon, sz, sz, 0, nullptr, DI_NORMAL);
+            } else {
+                RECT ir = { cx + (cellW - imgW) / 2, cy + 6, cx + (cellW - imgW) / 2 + imgW, cy + 6 + imgH };
+                HBRUSH gb = CreateSolidBrush(RGB(0xDF, 0xDF, 0xDF));
+                FillRect(dc, &ir, gb);
+                DeleteObject(gb);
+            }
+            std::wstring cap = Ellipsize(dc, g.fontSmall, ex.name, cellW - 8);
+            DrawTxt(dc, g.fontSmall, ex.isDir ? RGB(0x1A, 0x4F, 0x8F) : RGB(0x55, 0x55, 0x55),
+                    cx + 4, cy + cellH - g.smallPx - 6, cap);
+            continue;
+        }
+        int i = cellIdx - e;
+        Page& p = g.pages[i];
         RECT cell = { cx, cy + 3, cx + cellW, cy + cellH - 3 };
         bool sel = (i == cur);
         bool marked = (i == g.selIndex);      // 手动选中（右键/单击缩略图）的那页
@@ -4778,7 +4917,7 @@ static void GotoPage(int idx) {
     ScrollTo(g.pages[idx].y);
     if (g.viewMode) {
         int cellH = ThumbCellH();
-        g.thumbScroll = (idx / ThumbCols()) * cellH;
+        g.thumbScroll = ((idx + ExtraCount()) / ThumbCols()) * cellH;
         int tm = MaxThumbScroll();
         if (g.thumbScroll > tm) g.thumbScroll = tm;
     }
@@ -5874,6 +6013,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 int idx = ThumbHitTest(x, y);
                 if (idx >= 0) {
+                    int e = ExtraCount();
+                    if (idx < e) { OpenGridExtra(idx); return 0; }   // 文件夹 / 压缩包格子：单击就进去
+                    idx -= e;
                     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     if (ctrl) {
@@ -5999,7 +6141,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         // 双击缩略图 = 打开这一张看图：切全屏，并把这张定位到缩略图当前位置
         if (g.viewMode && x < g.treeW + g.thumbW) {
             int idx = ThumbHitTest(x, y);
-            if (idx >= 0) { g.selIndex = idx; GotoPage(idx); ToggleFullscreen(); }
+            if (idx >= 0) {
+                int e = ExtraCount();
+                if (idx < e) { OpenGridExtra(idx); return 0; }
+                idx -= e;
+                g.selIndex = idx;
+                GotoPage(idx);
+                ToggleFullscreen();
+            }
             return 0;
         }
         ToggleViewMode();
@@ -6086,7 +6235,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // 缩略图上右键：先把它设为选中页，再出这一页的旋转菜单
             int idx = ThumbHitTest(cp.x, cp.y);
             if (idx >= 0) {
-                g.selIndex = idx;
+                int e = ExtraCount();
+                if (idx < e) { ShowMenu(hwnd); return 0; }   // 文件夹/压缩包格子上右键：出主菜单，别当成图片
+                g.selIndex = idx - e;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
             ShowPageMenu(hwnd, sp.x, sp.y);
@@ -6511,3 +6662,4 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     CoUninitialize();
     return 0;
 }
+
