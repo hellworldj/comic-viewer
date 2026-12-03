@@ -777,6 +777,7 @@ struct App {
     int dragSplit;                 // 正在拖的分隔条：0 无 1 树/缩略图之间 2 缩略图/正图之间
     int dragX0, dragTree0, dragThumb0;
     int dragThumbPane;             // 正在缩略图栏里按住拖动滚动
+    int dragThumbSb, dragThumbSbDy; // 正在拖缩略图栏右侧滚动条（鼠标相对滑块顶部的偏移）
     int dragThumbY0, dragThumbScroll0, dragThumbRow;
     int selIndex;                  // 手动选中的页（右键/点击缩略图），旋转作用在它上面
     int probeNext, probeTotal;     // 尺寸探测进度：probeNext < probeTotal 表示后台还在探
@@ -856,7 +857,7 @@ struct App {
             fontLevel(2), batch(10), autoExif(false), mode(0), fixedW(1400),
             orgSep(7), orgKeep(1), pageGap(8),
             viewMode(0), treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
-            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), multiAnchor(-1),
+            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbSb(0), dragThumbSbDy(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), multiAnchor(-1),
             treeScroll(0), thumbScroll(0),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
@@ -1507,15 +1508,16 @@ static int PageAreaH() { return g.clientH - g.statusH; }
 static int ThumbPad() { return MulDiv(8, g.dpi, 96); }
 static int ThumbGapPx() { return MulDiv(6, g.dpi, 96); }
 static int ThumbMinCellW() { return MulDiv(108, g.dpi, 96); }
+static int ThumbSbW() { return MulDiv(12, g.dpi, 96); }   // 缩略图栏右侧滚动条的宽度
 static int ThumbCols() {
-    int inner = g.thumbW - 2 * ThumbPad();
+    int inner = g.thumbW - 2 * ThumbPad() - ThumbSbW();
     int gap = ThumbGapPx();
     if (inner < 1) return 1;
     int c = (inner + gap) / (ThumbMinCellW() + gap);
     return c < 1 ? 1 : c;
 }
 static int ThumbCellW() {
-    int inner = g.thumbW - 2 * ThumbPad();
+    int inner = g.thumbW - 2 * ThumbPad() - ThumbSbW();
     int gap = ThumbGapPx();
     int c = ThumbCols();
     int w = (inner - (c - 1) * gap) / c;
@@ -1715,6 +1717,29 @@ static int MaxThumbScroll() {
     if (visH < 1) visH = 1;
     int m = ThumbRows() * ThumbCellH() - visH;
     return m > 0 ? m : 0;
+}
+
+// 缩略图栏右侧的滚动条：只有内容高过可视区才出现（和预览区那条一样是竖条）
+static bool ThumbSbVisible() { return g.viewMode && MaxThumbScroll() > 0; }
+static int ThumbSbX() { return g.treeW + g.thumbW - ThumbSbW(); }
+static void ThumbSbMetrics(int& top, int& trackH, int& thumbY, int& thumbH) {
+    top = ThumbBackH();
+    trackH = PageAreaH() - ThumbBackH();
+    if (trackH < 1) trackH = 1;
+    int total = ThumbRows() * ThumbCellH();
+    if (total < 1) total = 1;
+    int vis = trackH;
+    thumbH = (int)((long long)trackH * vis / total);
+    if (thumbH < MulDiv(28, g.dpi, 96)) thumbH = MulDiv(28, g.dpi, 96);
+    if (thumbH > trackH) thumbH = trackH;
+    int maxScroll = MaxThumbScroll();
+    thumbY = top;
+    if (maxScroll > 0) thumbY = top + (int)((long long)(trackH - thumbH) * g.thumbScroll / maxScroll);
+}
+static bool ThumbSbHit(int x, int y) {
+    if (!ThumbSbVisible()) return false;
+    if (x < ThumbSbX() || x >= ThumbSbX() + ThumbSbW()) return false;
+    return y >= ThumbBackH() && y < PageAreaH();
 }
 
 static void UpdateScrollBar() {
@@ -4094,6 +4119,32 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
     }
     RestoreDC(dc, savedDC);
 
+    // 缩略图多了就在本栏右侧画一条竖向滚动条（和预览区那条同一套观感）
+    if (ThumbSbVisible()) {
+        int top, trackH, thumbY, thumbH;
+        ThumbSbMetrics(top, trackH, thumbY, thumbH);
+        int bx = ThumbSbX(), bw = ThumbSbW();
+        RECT tr = { bx, top, bx + bw, top + trackH };
+        HBRUSH tb = CreateSolidBrush(RGB(0xF0, 0xF0, 0xF0));
+        FillRect(dc, &tr, tb);
+        DeleteObject(tb);
+        RECT th = { bx + 2, thumbY, bx + bw - 2, thumbY + thumbH };
+        HBRUSH hb2 = CreateSolidBrush(RGB(0xBF, 0xBF, 0xBF));
+        FillRect(dc, &th, hb2);
+        DeleteObject(hb2);
+        // 上下两个小箭头，提示这里能滚
+        int aw = bw / 2 - 1;
+        int ax = bx + (bw - aw) / 2;
+        POINT up[3] = { { ax, top + 4 }, { ax + aw, top + 4 }, { ax + aw / 2, top + 1 } };
+        POINT dn[3] = { { ax, top + trackH - 5 }, { ax + aw, top + trackH - 5 }, { ax + aw / 2, top + trackH - 1 } };
+        HBRUSH ab = CreateSolidBrush(RGB(0x88, 0x88, 0x88));
+        HGDIOBJ ob = SelectObject(dc, ab);
+        Polygon(dc, up, 3);
+        Polygon(dc, dn, 3);
+        SelectObject(dc, ob);
+        DeleteObject(ab);
+    }
+
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xDD, 0xDD, 0xDD));
     HGDIOBJ op = SelectObject(dc, pen);
     MoveToEx(dc, x0 + w - 1, y0, nullptr);
@@ -6150,6 +6201,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (x < g.treeW + g.thumbW) {
+                // 右侧滚动条：按住条上任何位置先跳过去，再拖着走
+                if (ThumbSbHit(x, y)) {
+                    int top, trackH, thumbY, thumbH;
+                    ThumbSbMetrics(top, trackH, thumbY, thumbH);
+                    g.dragThumbSb = 1;
+                    g.dragThumbSbDy = (y >= thumbY && y < thumbY + thumbH) ? (y - thumbY) : (thumbH / 2);
+                    int span = trackH - thumbH;
+                    int want = span > 0 ? (int)((long long)(y - top - g.dragThumbSbDy) * MaxThumbScroll() / span) : 0;
+                    if (want < 0) want = 0;
+                    if (want > MaxThumbScroll()) want = MaxThumbScroll();
+                    g.thumbScroll = want;
+                    SyncThumbs();
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
                 if (ThumbBackHit(x, y)) {
                     // 点顶部「↑ 返回上级」条：回到上一级文件夹
                     std::wstring up = ParentOfDir(g.dir);
@@ -6218,6 +6285,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.magX = GET_X_LPARAM(lp);
         g.magY = GET_Y_LPARAM(lp);
         if (g.dragSplit) { ApplySplitDrag(GET_X_LPARAM(lp)); return 0; }
+        if (g.dragThumbSb) {
+            int top, trackH, thumbY, thumbH;
+            ThumbSbMetrics(top, trackH, thumbY, thumbH);
+            int span = trackH - thumbH;
+            int want = span > 0 ? (int)((long long)(GET_Y_LPARAM(lp) - top - g.dragThumbSbDy) * MaxThumbScroll() / span) : 0;
+            if (want < 0) want = 0;
+            if (want > MaxThumbScroll()) want = MaxThumbScroll();
+            int cellH = ThumbCellH() > 0 ? ThumbCellH() : 1;
+            int rowNow = want / cellH;
+            g.thumbScroll = want;
+            if (rowNow != g.dragThumbRow) { g.dragThumbRow = rowNow; SyncThumbs(); }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (g.dragThumbPane) {
             int dy = GET_Y_LPARAM(lp) - g.dragThumbY0;
             int m = MaxThumbScroll();
@@ -6249,6 +6330,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONUP: {
         if (g.dragSplit) { EndSplitDrag(); return 0; }
+        if (g.dragThumbSb) {
+            g.dragThumbSb = 0;
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (g.dragThumbPane) {
             g.dragThumbPane = 0;
             ReleaseCapture();
