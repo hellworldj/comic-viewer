@@ -2679,19 +2679,11 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
             FeedMore(64);
     }
     if (g.pages.empty()) {
-        // 这个目录自己没图片时：默认就停在「这里没有图片」，不自动往下挖子目录 ——
-        // 以前会自动扫 1~3 层子目录，结果一打开盘符/空目录，缩略图栏里就混进一堆
-        // 别的文件夹的图，还拖慢后台加载。只有开了「漫画模式」才往下收（连着看下一本）。
-        if (g.continueNext) {
-            bool isRootDrive = !dir.empty() && dir[dir.size() - 1] == L'\\' && dir.size() <= 3;
-            CollectSubDirs(dir, L"", g.feedSubs, isRootDrive ? 1 : 3);
-            g.feedRecursive = true;
-            g.feedDone = g.feedSubs.empty();
-            FeedMore(kFirstBatch);
-        } else {
-            g.feedRecursive = false;
-            g.feedDone = true;
-        }
+        // 这个目录自己没图片，就保持空着：缩略图栏不塞任何东西，也不自动去挖子目录
+        // （以前漫画模式会往下收 1~3 层子目录的图，结果点「返回上级」到一本没有图的上级目录时，
+        //  缩略图里突然灌进一堆别的书的图，看着像加载错了。接下一本只在读完当前这本时才发生。）
+        g.feedRecursive = false;
+        g.feedDone = true;
     }
     if (g.pages.empty()) {
         NoImagesText(L"这里没有图片，点左边的文件夹继续往下找");
