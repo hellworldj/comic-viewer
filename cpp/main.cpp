@@ -1637,9 +1637,9 @@ static void LayoutPages() {
         else if (g.mode == 3) dw = uniform;
         else if (g.mode == 1) dw = g.fixedW;
         else {
-            // 适应窗口：宽和高都要塞得进预览区，且保持原图宽高比（大图缩、小图不放大）
+            // 适应窗口（ACDSee 的「最佳宽高比」）：按原图宽高比把整页塞进预览区，
+            // 宽和高都不能超，图小于窗口时也放大到刚好占满一边，其它页跟着同比例显示。
             dw = availW;
-            if (dw > ew) dw = ew;
             int availH = PageAreaH() - 2 * gp;
             if (availH < 16) availH = 16;
             if (eh > 0) {
@@ -1672,6 +1672,12 @@ static void LayoutPages() {
         y += dh + gp;
     }
     g.totalH = y > 0 ? y : gp;
+    // 适应窗口且整本都没占满一屏时，把内容垂直居中（ACDSee 看图就是画在窗口正中）
+    if (g.mode == 0 && !g.pages.empty() && g.totalH < PageAreaH()) {
+        int extra = (PageAreaH() - g.totalH) / 2;
+        for (size_t i = 0; i < g.pages.size(); i++) g.pages[i].y += extra;
+        g.totalH = PageAreaH();
+    }
 }
 
 static int MaxScroll() {
