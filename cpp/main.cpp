@@ -13,6 +13,7 @@
 #include <knownfolders.h>
 #include <commctrl.h>
 #include <wincodec.h>
+#include <dbghelp.h>
 #include <string>
 #include <map>
 #include <vector>
@@ -78,9 +79,186 @@ static void PerfMark(const char* tag, DWORD t0, DWORD limit = 600) {
     FILE* fp = nullptr;
     _wfopen_s(&fp, Join(ExeDir(), L"stall.log").c_str(), L"a, ccs=UTF-8");
     if (!fp) return;
-    fwprintf(fp, L"[%lu ms] %hs\n", ms, tag);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    fwprintf(fp, L"%04d-%02d-%02d %02d:%02d:%02d [%lu ms] %hs\n",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ms, tag);
     fclose(fp);
 }
+
+// ---------------------------------------------------------------- 诊断日志（崩溃 / 卡顿）
+// exe 目录下三个东西：
+//   stall.log            慢操作（>600ms）、界面连续几秒没响应、单张图读取超时
+//   crash_<时间>.log     崩溃现场：异常码、出错地址、所在模块、当时在干什么、最近动作链
+//   crash_<时间>.dmp     迷你转储，可以拿 WinDbg / Visual Studio 直接打开看调用栈
+// 这套东西平时只有几十字节的写入，不影响正常看图的性能。
+static std::mutex g_diagM;
+static std::wstring g_curOp;                  // 当前正在执行的耗时操作（给卡顿/崩溃日志做上下文）
+static std::vector<std::wstring> g_crumbs;    // 最近一串动作，崩溃时一起吐出来
+static volatile LONG g_uiTick = 0;            // UI 线程心跳（GetTickCount）
+
+static std::wstring NowStamp() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t b[64];
+    swprintf(b, 64, L"%04d-%02d-%02d %02d:%02d:%02d.%03d",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    return b;
+}
+
+static std::wstring NowTag() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t b[32];
+    swprintf(b, 32, L"%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return b;
+}
+
+static void DiagAppendFile(const std::wstring& path, const std::wstring& line) {
+    FILE* fp = nullptr;
+    _wfopen_s(&fp, path.c_str(), L"a, ccs=UTF-8");
+    if (!fp) return;
+    fwprintf(fp, L"%ls\n", line.c_str());
+    fclose(fp);
+}
+
+static void DiagAppend(const wchar_t* file, const std::wstring& line) {
+    DiagAppendFile(Join(ExeDir(), file), line);
+}
+
+static void DiagCrumb(const std::wstring& s) {
+    std::unique_lock<std::mutex> lk(g_diagM);
+    g_crumbs.push_back(NowStamp().substr(11) + L"  " + s);
+    if (g_crumbs.size() > 60) g_crumbs.erase(g_crumbs.begin(), g_crumbs.begin() + (g_crumbs.size() - 60));
+}
+
+static void DiagOp(const std::wstring& s) {
+    std::unique_lock<std::mutex> lk(g_diagM);
+    g_curOp = s;
+}
+
+static std::wstring DiagOpText() {
+    std::unique_lock<std::mutex> lk(g_diagM);
+    return g_curOp;
+}
+
+static std::wstring DiagCrumbText() {
+    std::unique_lock<std::mutex> lk(g_diagM);
+    std::wstring out;
+    for (size_t i = 0; i < g_crumbs.size(); i++) out += L"    " + g_crumbs[i] + L"\n";
+    return out;
+}
+
+// 当前操作如果超过 limitMs 就记一条 stall.log（读图、探尺寸、缩略图解码都用它）
+static void OpDone(const std::wstring& what, DWORD t0, DWORD limitMs = 400) {
+    DWORD ms = GetTickCount() - t0;
+    if (ms < limitMs) return;
+    DiagAppend(L"stall.log", NowStamp() + L" [" + std::to_wstring(ms) + L" ms] " + what +
+                               L"  当前操作=" + DiagOpText());
+}
+
+// 界面卡死看门狗：UI 线程每秒打一次心跳，连续 4 秒没心跳就记一条，并带上当时在干什么
+static DWORD WINAPI DiagWatchdog(LPVOID) {
+    DWORD lastLog = 0;
+    for (;;) {
+        Sleep(800);
+        DWORD now = GetTickCount();
+        DWORD hb = (DWORD)InterlockedCompareExchange(&g_uiTick, 0, 0);
+        if (hb == 0) continue;
+        DWORD gap = now - hb;
+        if (gap > 4000 && hb != lastLog) {
+            lastLog = hb;
+            DiagAppend(L"stall.log", NowStamp() + L" [UI 无响应 " + std::to_wstring(gap) + L" ms] 当前操作=" +
+                                       DiagOpText());
+        }
+    }
+}
+
+static void DiagWriteCrash(EXCEPTION_POINTERS* ep) {
+    std::wstring tag = NowTag();
+    std::wstring logPath = Join(ExeDir(), (L"crash_" + tag + L".log").c_str());
+    std::wstring dumpPath = Join(ExeDir(), (L"crash_" + tag + L".dmp").c_str());
+    std::wstring body;
+    DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
+    void* addr = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    wchar_t b[128];
+    body += L"时间        " + NowStamp() + L"\n";
+    swprintf(b, 128, L"异常代码    0x%08X\n", code);
+    body += b;
+    swprintf(b, 128, L"出错地址    %p\n", addr);
+    body += b;
+    if (addr) {
+        HMODULE mod = nullptr;
+        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCWSTR)addr, &mod) && mod) {
+            wchar_t path[MAX_PATH] = {0};
+            GetModuleFileNameW(mod, path, MAX_PATH);
+            body += L"所在模块    " + std::wstring(path) + L"\n";
+        }
+    }
+    body += L"线程        " + std::to_wstring(GetCurrentThreadId()) + L"\n";
+    body += L"当前操作    " + DiagOpText() + L"\n";
+    body += L"进程/命令行 " + std::to_wstring(GetCurrentProcessId()) + L"\n";
+    body += L"程序        " + std::wstring(ExeDir()) + L"\n";
+    body += L"最近动作:\n" + DiagCrumbText();
+    DiagAppendFile(logPath, body);
+
+    HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
+    if (dbg) {
+        typedef BOOL (WINAPI* PFN_MiniDumpWriteDump)(HANDLE, DWORD, HANDLE, int, const void*, const void*, const void*);
+        PFN_MiniDumpWriteDump fn = (PFN_MiniDumpWriteDump)(void*)GetProcAddress(dbg, "MiniDumpWriteDump");
+        if (fn) {
+            HANDLE hFile = CreateFileW(dumpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                MINIDUMP_EXCEPTION_INFORMATION mei;
+                mei.ThreadId = GetCurrentThreadId();
+                mei.ExceptionPointers = ep;
+                mei.ClientPointers = FALSE;
+                // 2 = MiniDumpWithFullMemory 会写好几百 MB，这里只用「普通转储 + 异常信息」，
+                // 调用栈照样看得全，文件一般只有几 MB
+                fn(GetCurrentProcess(), GetCurrentProcessId(), hFile, 0 /* MiniDumpNormal */,
+                   ep ? &mei : nullptr, nullptr, nullptr);
+                CloseHandle(hFile);
+            }
+        }
+    }
+}
+
+// 会要命的异常码：访问冲突、栈溢出、堆损坏、fail-fast、非法指令、除零
+static bool DiagIsCrashCode(DWORD code) {
+    switch (code) {
+    case 0xC0000005:    // 访问冲突
+    case 0xC00000FD:    // 栈溢出
+    case 0xC0000374:    // 堆损坏
+    case 0xC0000409:    // fail-fast
+    case 0xC000001D:    // 非法指令
+    case 0xC0000094:    // 除零
+    case 0xC0000025:    // 不可继续的异常
+        return true;
+    default:
+        return false;
+    }
+}
+
+// 用向量化异常处理器：SetUnhandledExceptionFilter 在 Win10/11 上有 WER 抢在前面，
+// 实测常常根本不被调用；VEH 一定会先收到。只对致命异常码记日志和转储，其余原样放行。
+static LONG WINAPI DiagVeh(EXCEPTION_POINTERS* ep) {
+    static volatile LONG writing = 0;
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (!DiagIsCrashCode(code)) return EXCEPTION_CONTINUE_SEARCH;
+    if (InterlockedExchange(&writing, 1) != 0) return EXCEPTION_CONTINUE_SEARCH;   // 写日志时自己再崩，别递归
+    DiagWriteCrash(ep);
+    return EXCEPTION_CONTINUE_SEARCH;    // 照常交给系统/WER，进程该退还是退
+}
+
+static LONG WINAPI DiagCrashFilter(EXCEPTION_POINTERS* ep) {
+    static volatile LONG writing = 0;
+    if (InterlockedExchange(&writing, 1) == 0) DiagWriteCrash(ep);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 
 static std::wstring FileNameOf(const std::wstring& p) {
     size_t k = p.find_last_of(L'\\');
@@ -1047,9 +1225,13 @@ static bool ZipEntryData(int arc, int idx, std::vector<unsigned char>& out) {
 static bool PageImageBytes(const Page& p, std::vector<unsigned char>& out) {
     out.clear();
     if (p.zipIdx >= 0) return ZipEntryData(p.zipArc, p.zipIdx, out);
+    DWORD t0 = GetTickCount();
     HANDLE h = CreateFileW(p.fsPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) {
+        OpDone(L"打开文件失败 " + p.fsPath, t0, 200);
+        return false;
+    }
     LARGE_INTEGER sz;
     GetFileSizeEx(h, &sz);
     if (sz.QuadPart <= 0 || sz.QuadPart > 512LL * 1024 * 1024) { CloseHandle(h); return false; }
@@ -1063,7 +1245,10 @@ static bool PageImageBytes(const Page& p, std::vector<unsigned char>& out) {
         got += rd;
     }
     CloseHandle(h);
-    return got == out.size();
+    bool ok = got == out.size();
+    // 读一张图超过 250ms 就记一条：能直接看出是哪个盘/哪个文件慢
+    OpDone((ok ? L"读图 " : L"读图不完整 ") + p.fsPath + L" " + std::to_wstring(sz.QuadPart / 1024) + L"KB", t0, 250);
+    return ok;
 }
 
 static bool IsWebpPage(const Page& p) {
@@ -1234,12 +1419,18 @@ static void WorkerLoop() {
 
         Dib d;
         bool ok = false;
+        DWORD tDec = GetTickCount();
+        std::wstring what = (job.kind == 1 ? L"缩略图 " : L"整页 ") +
+                            (src.fsPath.empty() ? src.zipArc >= 0 ? L"zip条目" : L"?" : src.fsPath);
+        DiagOp(what);
         if (job.kind == 1 && !cacheKey.empty()) {
             Dib c;
             if (ThumbLoad(HashOf(cacheKey), c)) { d = c; ok = true; }
         }
         if (!ok) ok = DecodePage(src, job.targetW, src.orientation, job.band, d);
         if (ok && job.kind == 1 && !cacheKey.empty()) ThumbSave(HashOf(cacheKey), d);
+        OpDone(what + (ok ? L" 解码完成" : L" 解码失败"), tDec, 500);
+        DiagOp(L"");
 
         {
             std::unique_lock<std::mutex> lk(g.m);
@@ -2120,9 +2311,20 @@ static void SizeCacheStore(const Page& p) {
     g_szcDirty = true;
 }
 
+static bool ProbeOneRaw(Page& p, int& frames);
+
 static bool ProbeOne(Page& p, int& frames) {
     frames = 1;
     if (SizeCacheApply(p)) return true;
+    DWORD t0 = GetTickCount();
+    bool ok = ProbeOneRaw(p, frames);
+    // 探一张尺寸超过 350ms 记一条（慢盘上就是这类文件在拖后腿）
+    OpDone(L"探尺寸 " + (p.fsPath.empty() ? p.name : p.fsPath), t0, 350);
+    return ok;
+}
+
+static bool ProbeOneRaw(Page& p, int& frames) {
+    frames = 1;
     int w = 0, h = 0, o = 1;
     bool ok = false;
     if (IsWebpPage(p)) {
@@ -2645,6 +2847,7 @@ static void NoImagesText(const std::wstring& what) {
 
 static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     DWORD tLoad = GetTickCount();
+    DiagCrumb(L"打开目录 " + dir);
     ClearPages();
     ResetSources();
     g.dir = dir;
@@ -4562,6 +4765,7 @@ static void ToggleViewMode() {
 }
 
 static void GotoPage(int idx) {
+    DiagCrumb(L"跳页 " + std::to_wstring(idx + 1) + L"/" + std::to_wstring(g.pages.size()));
     // 目标页还没喂出来（分批加载）就先补够，再跳
     while (!g.feedDone && (int)g.pages.size() <= idx) {
         if (FeedMore(kFirstBatch) <= 0) break;
@@ -5056,6 +5260,7 @@ static void BatchPixels(HWND hwnd, int op) {
         g_bpItems = items;
     }
     g_bpOp = op;
+    DiagCrumb(L"批量处理开始 op=" + std::to_wstring(op) + L" 共" + std::to_wstring(items.size()) + L"张");
     g_bpDone.store(0); g_bpOkN.store(0); g_bpFailN.store(0);
     g_bpFinish.store(false);
     g_bpBusy.store(true);
@@ -5394,6 +5599,7 @@ static void OpenNextBook() {
         return;
     }
     OpenPath(next);
+    DiagCrumb(L"打开下一本 " + next);
 }
 
 // ---------------------------------------------------------------- 对话框
@@ -5658,6 +5864,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (ThumbBackHit(x, y)) {
                     // 点顶部「↑ 返回上级」条：回到上一级文件夹
                     std::wstring up = ParentOfDir(g.dir);
+                    DiagCrumb(L"点返回上级 " + g.dir + L" -> " + up);
                     if (!up.empty()) {
                         g.dir = up;
                         LoadDir(up, nullptr);
@@ -6289,8 +6496,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
     if (argv) LocalFree(argv);
 
+    // 崩溃/卡顿诊断：异常处理 + 界面心跳看门狗（日志都写在 exe 目录）
+    AddVectoredExceptionHandler(1, DiagVeh);
+    SetUnhandledExceptionFilter(DiagCrashFilter);
+    CloseHandle(CreateThread(nullptr, 0, DiagWatchdog, nullptr, 0, nullptr));
+    DiagCrumb(L"启动，目录=" + g.dir);
+
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
+        InterlockedExchange(&g_uiTick, (LONG)GetTickCount());   // 心跳：万一哪条消息处理太久，看门狗能记下来
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

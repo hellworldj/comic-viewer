@@ -139,7 +139,7 @@
 
 需要 x86_64 mingw-w64，且必须是 posix 线程模型（win32 线程模型没有 `std::thread`）。先编 miniz 四个 .c：
 
-```bash
+``bash
 x86_64-w64-mingw32-gcc -std=c99 -O2 -c third_party/miniz.c -o miniz.o
 x86_64-w64-mingw32-gcc -std=c99 -O2 -c third_party/miniz_tdef.c -o miniz_tdef.o
 x86_64-w64-mingw32-gcc -std=c99 -O2 -c third_party/miniz_tinfl.c -o miniz_tinfl.o
@@ -150,11 +150,11 @@ x86_64-w64-mingw32-g++-posix -std=c++17 -O2 -municode -mwindows \
   -I <libwebp>/src -I <libwebp> \
   main.cpp miniz.o miniz_tdef.o miniz_tinfl.o miniz_zip.o <build>/libwebp.a -o 连续看图C++.exe \
   -lwindowscodecs -lole32 -luuid -loleaut32 -lshlwapi -lshell32 -lcomdlg32 -lcomctl32 -lgdi32 -luser32 -lpthread
-```
+``
 
 libwebp 1.4.0 交叉编译（只要解码器，nine encoder 工具全关）：
 
-```bash
+``bash
 cmake ../libwebp-1.4.0 -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
   -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres -DCMAKE_BUILD_TYPE=Release \
   -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF -DWEBP_BUILD_GIF2WEBP=OFF \
@@ -253,3 +253,16 @@ Windows 本机可用 MSYS2 / winlibs 的 mingw-w64（**一定选 msvcrt 运行�
 - 打开一个自己没图片的文件夹（包括点「返回上级」回到只装着章节文件夹的上级目录）时，缩略图栏保持空着，不再自动往下挖子目录往里灌图。
 - 原因：漫画模式原来会在空目录下收 1~3 层子目录的图，结果翻到上级目录时缩略图里突然出现一堆别的书的图，看着像加载错了。接下一本的行为不受影响，仍然只在当前这本读完之后触发。
 - 实测：`comic=1`、从 `第01话` 点返回上级到 `3D教…`，缩略图栏空白，只有顶部「↑ 返回上级」条。
+
+
+## 崩溃日志与卡顿日志
+
+日志都写在 exe 所在目录，不用开开关，正常跑不产生垃圾文件：
+
+- `stall.log`：只在真的慢时才写一行，格式 `2026-12-03 19:24:03.789 [47 ms] 整页 xxx.jpg 解码完成 当前操作=…`。触发点：界面心跳断超过 4 秒（界面线程卡死）；读图超 250ms；探尺寸超 350ms；整页/缩略图解码超 500ms。平时是空的，报「卡了」时把最后几十行发来即可。
+- `crash_<YYYYMMDD-HHMMSS>.log`：崩溃时写，含异常码、出错地址、所在模块、线程、当前正在做的操作，以及崩溃前最近 60 条动作面包屑（打开目录、跳页、点返回上级、批量处理、接下一本等，带毫秒时间）。
+- `crash_<YYYYMMDD-HHMMSS>.dmp`：同一次崩溃的内存转储（MiniDumpNormal），用 WinDbg 或 Visual Studio 直接打开，能看调用栈。
+
+- 崩溃捕获用的是向量化异常处理（`AddVectoredExceptionHandler`）而不是 `SetUnhandledExceptionFilter`：本机 Win10/11 上实测后者根本不被调用（用最小程序验证过），前者能稳定收到 0xC0000005 等致命异常；只认访问冲突、栈溢出、堆破坏、栈缓冲溢出、非法指令、整除零这几种码，不误伤普通异常。
+- 实测：注入空指针写后运行，产出 `crash_20261203-191834.log`（364 B，记到 `0xC0000005`、出错模块、当前操作「整页 …png」、面包屑「打开目录 %USERPROFILE%\Documents」）与 `.dmp`（80,360 B）；`stall.log` 的写入链路也用「把阈值临时改成 1ms」的版本验证过，能正常逐行落盘；正常跑 一份 114 页的图集时 `stall.log` 为空。
+

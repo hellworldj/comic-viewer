@@ -2,7 +2,7 @@ chcp 936 >nul
 @echo off
 setlocal
 cd /d "%~dp0"
-rem Èô PATH ÀïÃ»ÓÐ±àÒëÆ÷£¬×Ô¶¯Ê¹ÓÃ±¾»ú±ãÐ¯¹¤¾ßÁ´
+rem ï¿½ï¿½ PATH ï¿½ï¿½Ã»ï¿½Ð±ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ô¶ï¿½Ê¹ï¿½Ã±ï¿½ï¿½ï¿½ï¿½ï¿½Ð¯ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
 set MINGW=mingw64\bin
 where g++ >nul 2>nul || set PATH=%MINGW%;%PATH%
 set CXX=g++
@@ -11,11 +11,11 @@ set WRC=windres
 if not exist dist mkdir dist
 if not exist build mkdir build
 
-echo [1/4] ±àÒëÍ¼±ê×ÊÔ´£¨ÈýÉ«Í¼±ê + °æ±¾ÐÅÏ¢£©
+echo [1/4] ï¿½ï¿½ï¿½ï¿½Í¼ï¿½ï¿½ï¿½ï¿½Ô´ï¿½ï¿½ï¿½ï¿½É«Í¼ï¿½ï¿½ + ï¿½æ±¾ï¿½ï¿½Ï¢ï¿½ï¿½
 %WRC% --codepage=65001 -I . resources.rc -O coff -o build\app_res.o
 if errorlevel 1 exit /b 1
 
-echo [2/4] ±àÒë miniz
+echo [2/4] ï¿½ï¿½ï¿½ï¿½ miniz
 %CC% -std=c99 -O2 -c third_party\miniz.c -o build\miniz.o
 if errorlevel 1 exit /b 1
 %CC% -std=c99 -O2 -c third_party\miniz_tdef.c -o build\miniz_tdef.o
@@ -25,13 +25,13 @@ if errorlevel 1 exit /b 1
 %CC% -std=c99 -O2 -c third_party\miniz_zip.c -o build\miniz_zip.o
 if errorlevel 1 exit /b 1
 
-echo [3/4] ±àÒë²¢Á´½ÓÖ÷³ÌÐò£¨º¬ libwebp ¾²Ì¬¿â£©
-%CXX% -std=c++17 -O2 -municode -mwindows -static -static-libgcc -static-libstdc++ -D_WIN32_WINNT=0x0601 -I third_party\webp main.cpp build\app_res.o build\miniz.o build\miniz_tdef.o build\miniz_tinfl.o build\miniz_zip.o -o "dist\Á¬Ðø¿´Í¼C++.exe" -Lthird_party\webp -lwebpdemux -lwebp -lsharpyuv -lwindowscodecs -lmsimg32 -lole32 -luuid -loleaut32 -lshlwapi -lshell32 -lcomdlg32 -lcomctl32 -lgdi32 -luser32 -lpthread
+echo [3/4] ï¿½ï¿½ï¿½ë²¢ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ò£¨ºï¿½ libwebp ï¿½ï¿½Ì¬ï¿½â£©
+%CXX% -std=c++17 -O2 -municode -mwindows -static -static-libgcc -static-libstdc++ -D_WIN32_WINNT=0x0601 -I third_party\webp main.cpp build\app_res.o build\miniz.o build\miniz_tdef.o build\miniz_tinfl.o build\miniz_zip.o -o "dist\ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Í¼C++.exe" -Lthird_party\webp -lwebpdemux -lwebp -lsharpyuv -lwindowscodecs -lmsimg32 -lole32 -luuid -loleaut32 -lshlwapi -lshell32 -lcomdlg32 -lcomctl32 -lgdi32 -luser32 -lpthread -ldbghelp
 if errorlevel 1 goto fail
 
-echo [4/4] Íê³É£ºdist\Á¬Ðø¿´Í¼C++.exe
+echo [4/4] ï¿½ï¿½É£ï¿½dist\ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Í¼C++.exe
 exit /b 0
 
 :fail
-echo [x] ±àÒëÊ§°Ü
+echo [x] ï¿½ï¿½ï¿½ï¿½Ê§ï¿½ï¿½
 exit /b 1
