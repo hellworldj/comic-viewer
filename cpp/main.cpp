@@ -589,8 +589,10 @@ struct App {
     int dragSplit;                 // 正在拖的分隔条：0 无 1 树/缩略图之间 2 缩略图/正图之间
     int dragX0, dragTree0, dragThumb0;
     int dragThumbPane;             // 正在缩略图栏里按住拖动滚动
-    int dragThumbY0, dragThumbScroll0;
+    int dragThumbY0, dragThumbScroll0, dragThumbRow;
     int selIndex;                  // 手动选中的页（右键/点击缩略图），旋转作用在它上面
+    int probeNext, probeTotal;     // 尺寸探测进度：probeNext < probeTotal 表示后台还在探
+    int probeTick;                 // 探测计时器跑了几轮（每几轮才重排一次版面）
     std::vector<unsigned char> multi;   // 缩略图多选标记（长度跟 pages 一致，1 = 选中）
     int multiAnchor;               // Shift 连选的起点
 
@@ -666,7 +668,7 @@ struct App {
             fontLevel(2), batch(10), autoExif(false), mode(0), fixedW(1400),
             orgSep(7), orgKeep(1), pageGap(8),
             viewMode(0), treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
-            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbY0(0), dragThumbScroll0(0), selIndex(-1), multiAnchor(-1),
+            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), multiAnchor(-1),
             treeScroll(0), thumbScroll(0),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
@@ -1593,7 +1595,7 @@ static void SyncThumbs() {
     int cellH = ThumbCellH();
     int cols = ThumbCols();
     int firstRow = g.thumbScroll / cellH;
-    int lastRow = (g.thumbScroll + PageAreaH()) / cellH + 1;
+    int lastRow = (g.thumbScroll + (PageAreaH() - ThumbBackH())) / cellH + 1;
     if (firstRow < 0) firstRow = 0;
     int first = firstRow * cols;
     int last = (lastRow + 1) * cols;
@@ -2047,9 +2049,81 @@ static bool ListZipImages(int arc, std::vector<Page>& out) {
 }
 
 // 探测单页真实尺寸/朝向；frames 回传帧数，多帧展开交给调用方
+// ---------------------------------------------------------------- 尺寸缓存
+// E: 这种慢盘（网络盘/WSL 挂载）上，一张一张读文件头探尺寸能慢到几秒/几十张，
+// 每次换目录重探一遍就会「未响应」。这里把探到的原始宽高按「路径+文件大小」存盘，
+// 下次进同一个目录直接命中，不用再碰磁盘。
+static std::map<std::wstring, long long> g_szc;   // key -> w | h<<16 | orient<<32
+static bool g_szcLoaded = false;
+static bool g_szcDirty = false;
+
+static std::wstring SizeCachePath() { return Join(ExeDir(), L"sizecache.dat"); }
+
+static void SizeCacheLoad() {
+    if (g_szcLoaded) return;
+    g_szcLoaded = true;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, SizeCachePath().c_str(), L"rb") != 0 || !f) return;
+    int n = 0;
+    if (fread(&n, 4, 1, f) != 1 || n <= 0 || n > 2000000) { fclose(f); return; }
+    for (int i = 0; i < n; i++) {
+        int len = 0;
+        if (fread(&len, 4, 1, f) != 1 || len <= 0 || len > 8192) { fclose(f); return; }
+        std::wstring k((size_t)len, L'\0');
+        if (fread(&k[0], 2, (size_t)len, f) != (size_t)len) { fclose(f); return; }
+        long long v = 0;
+        if (fread(&v, 8, 1, f) != 1) { fclose(f); return; }
+        g_szc[k] = v;
+    }
+    fclose(f);
+}
+
+static void SizeCacheSave() {
+    if (!g_szcDirty) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, SizeCachePath().c_str(), L"wb") != 0 || !f) return;
+    int n = (int)g_szc.size();
+    fwrite(&n, 4, 1, f);
+    for (auto& kv : g_szc) {
+        int len = (int)kv.first.size();
+        fwrite(&len, 4, 1, f);
+        fwrite(kv.first.c_str(), 2, (size_t)len, f);
+        fwrite(&kv.second, 8, 1, f);
+    }
+    fclose(f);
+    g_szcDirty = false;
+}
+
+static std::wstring SizeKeyOf(const Page& p) { return p.fsPath + L"|" + p.sizeText; }
+
+static bool SizeCacheApply(Page& p) {
+    if (p.fsPath.empty() || p.sizeText.empty()) return false;
+    auto it = g_szc.find(SizeKeyOf(p));
+    if (it == g_szc.end()) return false;
+    long long v = it->second;
+    int w = (int)(v & 0xFFFF), h = (int)((v >> 16) & 0xFFFF), o = (int)((v >> 32) & 0xF);
+    if (w <= 0 || h <= 0) return false;
+    p.natW = w; p.natH = h; p.orientation = o > 0 ? o : 1;
+    return true;
+}
+
+static void SizeCacheStore(const Page& p) {
+    if (p.fsPath.empty() || p.sizeText.empty()) return;
+    if (p.natW <= 0 || p.natH <= 0 || p.failed) return;
+    int w = p.natW > 0xFFFF ? 0xFFFF : p.natW;
+    int h = p.natH > 0xFFFF ? 0xFFFF : p.natH;
+    long long v = (long long)w | ((long long)h << 16) | ((long long)(p.orientation & 0xF) << 32);
+    std::wstring k = SizeKeyOf(p);
+    auto it = g_szc.find(k);
+    if (it != g_szc.end() && it->second == v) return;
+    g_szc[k] = v;
+    g_szcDirty = true;
+}
+
 static bool ProbeOne(Page& p, int& frames) {
-    int w = 0, h = 0, o = 1;
     frames = 1;
+    if (SizeCacheApply(p)) return true;
+    int w = 0, h = 0, o = 1;
     bool ok = false;
     if (IsWebpPage(p)) {
         std::vector<unsigned char> data;
@@ -2061,6 +2135,7 @@ static bool ProbeOne(Page& p, int& frames) {
         }
         if (ok) {
             p.natW = w; p.natH = h; p.orientation = o;
+            SizeCacheStore(p);
             return true;
         }
         // webp 自己探不出来就往下走系统 WIC，别一上来就判死
@@ -2096,6 +2171,7 @@ static bool ProbeOne(Page& p, int& frames) {
     }
     if (o >= 5 && o <= 8) { int t = w; w = h; h = t; }
     p.natW = w; p.natH = h; p.orientation = o;
+    SizeCacheStore(p);
     return true;
 }
 
@@ -2141,6 +2217,9 @@ static void ClearPages() {
     AnimClose();
     g_anim.failIdx = -99;
     g.totalImgs = 0;
+    g.probeNext = -1;
+    g.probeTotal = 0;
+    if (g.hwnd) KillTimer(g.hwnd, 13);
     {
         std::unique_lock<std::mutex> lk(g.m);
         g.gen++;
@@ -2430,8 +2509,80 @@ static void FeedIfNearEnd() {
          (g.feedDone ? L" done" : L""));
 }
 
+// 版面重排时别让画面乱跳：记住当前顶部的页和页内偏移，排完再把这页贴回顶部
+static void RelayoutKeepTop() {
+    int anchor = TopPageIndex();
+    int off = 0, ah = 0;
+    if (anchor >= 0 && anchor < (int)g.pages.size()) {
+        off = g.scroll - g.pages[anchor].y;
+        ah = g.pages[anchor].dispH;
+        if (off < 0) off = 0;
+        if (ah > 0 && off > ah) off = ah;
+    }
+    LayoutPages();
+    if (anchor >= 0 && anchor < (int)g.pages.size()) {
+        int y = g.pages[anchor].y + off;
+        int m = MaxScroll();
+        g.scroll = y < 0 ? 0 : (y > m ? m : y);
+    } else {
+        g.scroll = 0;
+    }
+    UpdateScrollBar();
+    UpdateStatusText();
+    SyncVisible();
+    SyncThumbs();
+    InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+// 尺寸探测：小目录一次探完；大目录（尤其慢盘）先探前 48 页把界面交出来，
+// 剩下的交给计时器一小批一小批地探，探一批重排一次版面。
+static void StartSizeProbe() {
+    SizeCacheLoad();
+    int n = (int)g.pages.size();
+    int fast = n <= 48 ? n : 48;
+    for (int i = 0; i < fast; i++) {
+        Page& p = g.pages[i];
+        if (p.natW > 0 && p.natH > 0) continue;
+        int frames = 1;
+        ProbeOne(p, frames);
+    }
+    g.probeNext = fast;
+    g.probeTotal = n;
+    g.probeTick = 0;
+    if (fast < n && g.hwnd) SetTimer(g.hwnd, 13, 20, nullptr);
+}
+
+static void ProbeTick() {
+    int n = (int)g.pages.size();
+    if (g.probeNext < 0 || g.probeTotal <= 0 || g.probeNext >= g.probeTotal || g.probeNext >= n) {
+        if (g.hwnd) KillTimer(g.hwnd, 13);
+        g.probeNext = -1;
+        return;
+    }
+    DWORD t0 = GetTickCount();
+    int i = g.probeNext;
+    while (i < g.probeTotal && i < n) {
+        Page& p = g.pages[i];
+        if (p.natW > 0 || p.natH > 0) { i++; continue; }
+        int frames = 1;
+        ProbeOne(p, frames);
+        i++;
+        if (GetTickCount() - t0 > 90) break;    // 慢盘上一批别啃太久，把消息还给界面
+    }
+    g.probeNext = i;
+    g.probeTick++;
+    bool done = (i >= g.probeTotal || i >= n);
+    if (done) {
+        if (g.hwnd) KillTimer(g.hwnd, 13);
+        g.probeNext = -1;
+        SizeCacheSave();
+    }
+    // 每 4 批（约 80~100ms）校正一次版面，既不会明显跳，也不会让高度差攒太久
+    if (done || (g.probeTick % 4) == 0) RelayoutKeepTop();
+}
+
 static void AfterLoad(const std::wstring* jumpToName) {
-    ProbeRange(g.pages);
+    StartSizeProbe();
     g.selIndex = -1;
     MultiClear();          // 换目录 / 刷新后旧的选中不再有意义
     LayoutPages();
@@ -3650,6 +3801,7 @@ static std::wstring KnownDir(const KNOWNFOLDERID& id) {
 }
 
 static void SaveConfig() {
+    SizeCacheSave();
     std::wstring f = IniPath();
     RECT r;
     GetWindowRect(g.hwnd, &r);
@@ -5391,6 +5543,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ThumbFeedTick();
             return 0;
         }
+        if (wp == 13) {         // 尺寸探测分批推进（慢盘上不让界面卡死）
+            ProbeTick();
+            return 0;
+        }
         break;
 
     case WM_ERASEBKGND:
@@ -5543,12 +5699,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g.multiAnchor = idx;
                     g.selIndex = idx;
                     GotoPage(idx);
+                    return 0;          // 点中格子就到此为止，别顺带开始拖动滚动
                 }
                 // 没点中格子 = 在缩略图栏空白处按住，可以上下拖动滚动
                 if (MaxThumbScroll() > 0) {
                     g.dragThumbPane = 1;
                     g.dragThumbY0 = y;
                     g.dragThumbScroll0 = g.thumbScroll;
+                    g.dragThumbRow = g.thumbScroll / (ThumbCellH() > 0 ? ThumbCellH() : 1);
                     SetCapture(hwnd);
                 }
                 return 0;
@@ -5575,7 +5733,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.thumbScroll = g.dragThumbScroll0 - dy;
             if (g.thumbScroll < 0) g.thumbScroll = 0;
             if (g.thumbScroll > m) g.thumbScroll = m;
-            SyncThumbs();
+            // 只在滚动跨过一行时才补缩略图任务：每次鼠标移动都投任务会把队列刷爆，界面像卡死
+            int cellH = ThumbCellH() > 0 ? ThumbCellH() : 1;
+            int row = g.thumbScroll / cellH;
+            if (row != g.dragThumbRow) { g.dragThumbRow = row; SyncThumbs(); }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
