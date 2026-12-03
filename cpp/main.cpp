@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
+#include <fstream>
 #include "third_party/miniz.h"
 #include <webp/decode.h>
 #include <webp/demux.h>
@@ -2058,6 +2059,102 @@ static HICON BigArcHIcon() {
     return h;
 }
 
+// 读桌面 ini：返回文件里的 "键=值" 文本（找不到给空串）。desktop.ini 可能是 ANSI、
+// UTF-8 或 UTF-16LE，这里手动解析，避免 GetPrivateProfileStringW 对编码挑食。
+static std::wstring DesktopIniValue(const std::wstring& iniPath, const std::wstring& key) {
+    std::ifstream f(iniPath.c_str(), std::ios::binary);
+    if (!f) return std::wstring();
+    std::string raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (raw.size() < 4) return std::wstring();
+    std::wstring text;
+    if (raw[0] == '\xFF' && raw[1] == '\xFE') {                 // UTF-16LE
+        const wchar_t* p = (const wchar_t*)(raw.data() + 2);
+        text.assign(p, (raw.size() - 2) / 2);
+    } else {
+        int n = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), nullptr, 0);
+        if (n > 0) {
+            text.resize(n);
+            MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &text[0], n);
+            // UTF-8 解出乱码时（含大量 \xEF\xBF\xBD）退回 ANSI
+            if (text.find(L'\xFFFD') != std::wstring::npos) {
+                n = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), nullptr, 0);
+                text.resize(n);
+                MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), &text[0], n);
+            }
+        }
+    }
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t e = text.find_first_of(L"\r\n", pos);
+        if (e == std::wstring::npos) e = text.size();
+        std::wstring line = text.substr(pos, e - pos);
+        pos = e + 1;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        std::wstring k = line.substr(0, eq);
+        size_t b = k.find_first_not_of(L" \t");
+        size_t e2 = k.find_last_not_of(L" \t");
+        if (b == std::wstring::npos) continue;
+        k = k.substr(b, e2 - b + 1);
+        if (_wcsicmp(k.c_str(), key.c_str()) != 0) continue;
+        std::wstring v = line.substr(eq + 1);
+        b = v.find_first_not_of(L" \t");
+        e2 = v.find_last_not_of(L" \t");
+        if (b == std::wstring::npos) return std::wstring();
+        return v.substr(b, e2 - b + 1);
+    }
+    return std::wstring();
+}
+
+// 目录自带图标：解析 desktop.ini 的 IconResource（或旧式 IconFile + IconIndex），
+// 取出图标；解析不出来返回 nullptr，调用方退回系统文件夹图标。
+static HICON FolderCustomIcon(const std::wstring& dir) {
+    static std::map<std::wstring, HICON> cache;
+    std::map<std::wstring, HICON>::iterator it = cache.find(dir);
+    if (it != cache.end()) return it->second;
+
+    HICON result = nullptr;
+    std::wstring ini = Join(dir, L"desktop.ini");
+    if (GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        std::wstring res = DesktopIniValue(ini, L"IconResource");
+        std::wstring file, idxText;
+        if (!res.empty()) {
+            size_t comma = res.rfind(L',');
+            if (comma != std::wstring::npos) {
+                std::wstring tail = res.substr(comma + 1);
+                bool numeric = !tail.empty();
+                for (size_t i = 0; i < tail.size(); i++) {
+                    if (!iswdigit(tail[i]) && !(i == 0 && tail[i] == L'-')) { numeric = false; break; }
+                }
+                if (numeric) { file = res.substr(0, comma); idxText = tail; }
+            }
+            if (file.empty()) file = res;
+        } else {
+            file = DesktopIniValue(ini, L"IconFile");
+            idxText = DesktopIniValue(ini, L"IconIndex");
+        }
+        if (!file.empty()) {
+            wchar_t expanded[MAX_PATH * 2];
+            if (ExpandEnvironmentStringsW(file.c_str(), expanded, MAX_PATH * 2) > 0)
+                file = expanded;
+            // 相对路径按 desktop.ini 所在目录解析
+            if (file.size() > 1 && file[0] != L'\\' && file[1] != L':')
+                file = Join(dir, file.c_str());
+            int idx = 0;
+            if (!idxText.empty()) idx = _wtoi(idxText.c_str());
+            HICON big = nullptr, small = nullptr;
+            if (SUCCEEDED(SHDefExtractIconW(file.c_str(), idx, 0, &big, &small, 48)) && big) {
+                result = big;
+                if (small) DestroyIcon(small);
+            } else if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                // 不是图标资源但文件存在（少见）：按普通图片当图标画不出来，就放弃
+            }
+        }
+    }
+    cache[dir] = result;
+    return result;
+}
+
 // 网格里文件夹/压缩包格子用的图标：直接向 shell 要一张大图标（自带透明，画的时候不用愁黑底）
 static HICON ShellIconFor(const std::wstring& path) {
     static std::map<std::wstring, HICON> m;
@@ -3767,8 +3864,13 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
         int ipx = 16, iy = y + (rowH - 16) / 2;
         bool drewIcon = false;
         HICON stock = nullptr;
+        // 目录节点优先用该目录 desktop.ini 里指定的图标（和资源管理器一致）
+        if (!n.isGroup && !n.isFile && !n.path.empty()) {
+            HICON cust = FolderCustomIcon(n.path);
+            if (cust) drewIcon = DrawIconEx(dc, ix, iy, cust, ipx, ipx, 0, nullptr, DI_NORMAL) != 0;
+        }
         bool useShell = n.isGroup || (n.iconKey.size() == 3 && n.iconKey[1] == L':');   // 组节点/盘符数量少，按真实 shell 图标
-        if (!useShell) stock = n.isFile ? ArcHIcon() : FolderHIcon();
+        if (!drewIcon && !useShell) stock = n.isFile ? ArcHIcon() : FolderHIcon();
         if (stock) drewIcon = DrawIconEx(dc, ix, iy, stock, ipx, ipx, 0, nullptr, DI_NORMAL) != 0;
         HBITMAP ihb = nullptr;
         if (!drewIcon) {
@@ -3868,7 +3970,13 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
             HBRUSH eb = CreateSolidBrush(RGB(0xFF, 0xFF, 0xFF));
             FillRect(dc, &ec, eb);
             DeleteObject(eb);
-            HICON icon = ex.isDir ? BigFolderHIcon() : BigArcHIcon();
+            HICON icon = nullptr;
+            if (ex.isDir) {
+                icon = FolderCustomIcon(ex.path);          // 先看该目录 desktop.ini 里指定的图标
+                if (!icon) icon = BigFolderHIcon();
+            } else {
+                icon = BigArcHIcon();
+            }
             if (!icon) icon = ShellIconFor(ex.path);
             if (icon) {
                 int sz = imgH < 1 ? 1 : imgH;
@@ -6709,4 +6817,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     CoUninitialize();
     return 0;
 }
+
+
 

@@ -304,3 +304,12 @@ Windows 本机可用 MSYS2 / winlibs 的 mingw-w64（**一定选 msvcrt 运行�
 
 - 显示区现在按原图宽高比缩放。为避免文件头尺寸（含 EXIF 方向）和实际解码结果不一致造成变形，整页解码完成后会用真实像素的宽高比再校准一次并重新排版。
 - 实测日志：1088×1920 的竖图，预览区 1352×906 时算出 504×889，比例与 1088:1920 一致（已按高度收敛、左右留白）。
+
+## 文件夹图标读 desktop.ini
+
+- 左侧文件树和中间缩略图里的文件夹，现在会读该目录下的 desktop.ini：
+  - [.ShellClassInfo] IconResource=<dll 或 ico 路径>,<序号或 -资源号>
+  - 旧式写法 IconFile= + IconIndex=
+- 路径为相对路径时按 desktop.ini 所在目录解析，环境变量（如 %SystemRoot%）会展开；取不出来就退回系统标准文件夹图标。
+- ini 可能是 ANSI / UTF-8 / UTF-16LE，三种都按内容判断编码后再解析。
+- 效果与资源管理器一致：SHELL32.dll,41 显示绿色树图标，SHELL32.dll,27 显示感叹号图标，没有 desktop.ini 的显示普通黄文件夹。
