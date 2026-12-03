@@ -3353,22 +3353,29 @@ static void OpenPath(const std::wstring& path) {
 
 // ---------------------------------------------------------------- 目录树
 static std::vector<std::wstring> ListSubDirs(const std::wstring& dir) {
-    std::vector<std::wstring> out;
+    std::vector<GridExtra> out;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return out;
+    if (h == INVALID_HANDLE_VALUE) return std::vector<std::wstring>();
     do {
         if (SkipHiddenEntry(fd)) continue;
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-        out.push_back(fd.cFileName);
+        GridExtra x;
+        x.name = fd.cFileName;
+        x.path = Join(dir, fd.cFileName);
+        x.isDir = true;
+        x.t = ((unsigned long long)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        out.push_back(x);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-    std::sort(out.begin(), out.end(), [](const std::wstring& a, const std::wstring& b) {
-        bool fa = IsFinalName(a), fb = IsFinalName(b);
-        if (fa != fb) return !fa;
-        return NaturalCmp(a, b) < 0;
+    // 目录树也跟随「排序」菜单：名字升/降、修改时间升/降
+    std::sort(out.begin(), out.end(), [](const GridExtra& a, const GridExtra& b) {
+        return NameLessMode(a.name, a.t, b.name, b.t);
     });
-    return out;
+    std::vector<std::wstring> names;
+    names.reserve(out.size());
+    for (size_t i = 0; i < out.size(); i++) names.push_back(out[i].name);
+    return names;
 }
 
 static int CountSubDirs(const std::wstring& dir) {
@@ -6127,16 +6134,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (row >= 0 && row < (int)g.nodes.size()) {
                     TreeNode n = g.nodes[row];
                     if (n.isFile) { OpenPath(n.path); return 0; }
-                    // 整行任意位置都能切换：点一下展开（并加载），再点一下收起，收起后不会换图
+                    // 分组节点只做展开收起；目录节点按当前树状态切换：
+                    // 已展开 → 收起（右侧内容不动）；未展开 → 展开并把该目录装进右边
+                    if (n.isGroup) { ToggleNode(row); return 0; }
                     bool wasExpanded = g.expanded.count(n.path) > 0;
-                    ToggleNode(row);
-                    if (n.isGroup) {
-                        ToggleNode(row);    // 分组节点（作者 / 快速访问 / 此电脑）只做展开收起
-                        return 0;
-                    }
-                    // 目录节点：点一下就展开并把它装进右边（已经展开的也照样重新读，
-                    // 不再「点第二下就收起、内容却还停在上一个目录」，那种行为看着就是点了没反应）
-                    if (!wasExpanded) ToggleNode(row);
+                    if (n.hasSub && wasExpanded) { ToggleNode(row); return 0; }
+                    if (n.hasSub && !wasExpanded) ToggleNode(row);
                     if (_wcsicmp(n.path.c_str(), g.dir.c_str()) != 0 ||
                         (g.pages.empty() && g.extras.empty())) {
                         g.dir = n.path;
