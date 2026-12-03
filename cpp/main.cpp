@@ -588,6 +588,8 @@ struct App {
     bool treeWUser, thumbWUser;    // 宽度是否由用户手拖过（拖过的就不再随字号重算）
     int dragSplit;                 // 正在拖的分隔条：0 无 1 树/缩略图之间 2 缩略图/正图之间
     int dragX0, dragTree0, dragThumb0;
+    int dragThumbPane;             // 正在缩略图栏里按住拖动滚动
+    int dragThumbY0, dragThumbScroll0;
     int selIndex;                  // 手动选中的页（右键/点击缩略图），旋转作用在它上面
     std::vector<unsigned char> multi;   // 缩略图多选标记（长度跟 pages 一致，1 = 选中）
     int multiAnchor;               // Shift 连选的起点
@@ -664,7 +666,7 @@ struct App {
             fontLevel(2), batch(10), autoExif(false), mode(0), fixedW(1400),
             orgSep(7), orgKeep(1), pageGap(8),
             viewMode(0), treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
-            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), selIndex(-1), multiAnchor(-1),
+            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbY0(0), dragThumbScroll0(0), selIndex(-1), multiAnchor(-1),
             treeScroll(0), thumbScroll(0),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
@@ -1326,6 +1328,17 @@ static int ThumbImgH() {
 }
 static int ThumbCellH() { return ThumbImgH() + g.smallPx + MulDiv(20, g.dpi, 96); }
 
+// 缩略图栏顶部的「返回上级」条：只有当前目录不是根目录（C:\ 这种）才出现
+static std::wstring ParentOfDir(const std::wstring& d) {
+    if (d.empty()) return L"";
+    std::wstring p = DirNameOf(d);
+    if (p == d || p.empty()) return L"";
+    if (p.size() == d.size()) return L"";
+    return p;
+}
+static bool CanGoUpDir() { return !ParentOfDir(g.dir).empty(); }
+static int ThumbBackH() { return CanGoUpDir() ? MulDiv(30, g.dpi, 96) : 0; }
+
 // 单张缩略图该按多宽的位图去解码。默认按格子宽就够；但特别宽扁/特别竖长的图，
 // 按格子宽解出来只有十几像素高（或几像素宽），后面再怎么放大都是糊的、还会被
 // 看成「压扁了」。遇到这种就先按「高度也够 imgH」反算一个更宽的位图。
@@ -1461,7 +1474,9 @@ static int MaxTreeScroll() {
 }
 
 static int MaxThumbScroll() {
-    int m = ThumbRows() * ThumbCellH() - PageAreaH();
+    int visH = PageAreaH() - ThumbBackH();       // 顶部「返回上级」条不参与滚动
+    if (visH < 1) visH = 1;
+    int m = ThumbRows() * ThumbCellH() - visH;
     return m > 0 ? m : 0;
 }
 
@@ -2273,6 +2288,14 @@ static std::vector<int> BatchTargets(bool* usedAll) {
 }
 
 // ---------------------------------------------------------------- 三栏分隔条拖动
+// 「返回上级」条命中：鼠标在缩略图栏顶部那条上
+static bool ThumbBackHit(int x, int y) {
+    if (!g.viewMode) return false;
+    if (!CanGoUpDir()) return false;
+    if (y < 0 || y >= ThumbBackH()) return false;
+    return x >= g.treeW && x < g.treeW + g.thumbW;
+}
+
 // 缩略图命中：从坐标算出第几页，落在格子外返回 -1
 static int ThumbHitTest(int x, int y) {
     if (!g.viewMode || g.pages.empty()) return -1;
@@ -2283,11 +2306,30 @@ static int ThumbHitTest(int x, int y) {
     int col = relX / (cellW + gap);
     if (col >= cols) return -1;
     if (relX - col * (cellW + gap) >= cellW) return -1;   // 落在格间缝里
-    int row = (y + g.thumbScroll) / cellH;
+    int relY = y - ThumbBackH();                          // 顶部那条不算进网格
+    if (relY < 0) return -1;
+    int row = (relY + g.thumbScroll) / cellH;
     if (row < 0) return -1;
     int idx = row * cols + col;
     if (idx < 0 || idx >= (int)g.pages.size()) return -1;
     return idx;
+}
+
+// 让某一格滚进可视区（方向键切换时用）
+static void ScrollThumbToIndex(int idx) {
+    int rows = ThumbRows(), cols = ThumbCols();
+    if (idx < 0 || rows <= 0 || cols <= 0) return;
+    int cellH = ThumbCellH();
+    int visH = PageAreaH() - ThumbBackH();
+    if (visH < cellH) visH = cellH;
+    int row = idx / cols;
+    int top = row * cellH, bottom = top + cellH;
+    if (top < g.thumbScroll) g.thumbScroll = top;
+    else if (bottom > g.thumbScroll + visH) g.thumbScroll = bottom - visH;
+    int m = MaxThumbScroll();
+    if (g.thumbScroll < 0) g.thumbScroll = 0;
+    if (g.thumbScroll > m) g.thumbScroll = m;
+    SyncThumbs();
 }
 
 static int SplitHitTest(int x, int y) {
@@ -3283,24 +3325,50 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
     HBRUSH hb = CreateSolidBrush(RGB(0xF3, 0xF3, 0xF3));
     FillRect(dc, &bg, hb);
     DeleteObject(hb);
+
+    // 顶部「返回上级」条：不是根目录才有，点了就回到上一级文件夹
+    int backH = ThumbBackH();
+    if (backH > 0) {
+        RECT bar = { x0, y0, x0 + w, y0 + backH };
+        HBRUSH bb = CreateSolidBrush(RGB(0xEA, 0xEF, 0xF6));
+        FillRect(dc, &bar, bb);
+        DeleteObject(bb);
+        HPEN bp = CreatePen(PS_SOLID, 1, RGB(0xC9, 0xD6, 0xE6));
+        HGDIOBJ obp = SelectObject(dc, bp);
+        MoveToEx(dc, x0, y0 + backH - 1, nullptr);
+        LineTo(dc, x0 + w, y0 + backH - 1);
+        SelectObject(dc, obp);
+        DeleteObject(bp);
+        std::wstring up = ParentOfDir(g.dir);
+        std::wstring label = L"\x2191 返回上级  " + up;
+        label = Ellipsize(dc, g.fontSmall, label, w - 2 * ThumbPad());
+        DrawTxt(dc, g.fontSmall, RGB(0x1A, 0x4F, 0x8F), x0 + ThumbPad(), y0 + (backH - g.smallPx) / 2, label);
+    }
     if (g.pages.empty()) return;
 
     int cellW = ThumbCellW(), cellH = ThumbCellH(), cols = ThumbCols();
     int gap = ThumbGapPx(), pad = ThumbPad();
     int imgW = ThumbImgW(), imgH = ThumbImgH();
     int cur = TopPageIndex();
+    int gridTop = y0 + backH;
+    int gridH = h - backH;
+    if (gridH < 1) gridH = 1;
 
     int firstRow = g.thumbScroll / cellH;
-    int lastRow = (g.thumbScroll + h) / cellH + 1;
+    int lastRow = (g.thumbScroll + gridH) / cellH + 1;
     if (lastRow > ThumbRows()) lastRow = ThumbRows();
     int first = firstRow * cols;
     int last = lastRow * cols;
+
+    // 网格只在「返回上级」条以下绘制，免得滚动时半截格子盖住那条
+    int savedDC = SaveDC(dc);
+    IntersectClipRect(dc, x0, gridTop, x0 + w, y0 + h);
 
     for (int i = first; i < last && i < (int)g.pages.size(); i++) {
         Page& p = g.pages[i];
         int row = i / cols, col = i % cols;
         int cx = x0 + pad + col * (cellW + gap);
-        int cy = y0 + row * cellH - g.thumbScroll;
+        int cy = gridTop + row * cellH - g.thumbScroll;
         RECT cell = { cx, cy + 3, cx + cellW, cy + cellH - 3 };
         bool sel = (i == cur);
         bool marked = (i == g.selIndex);      // 手动选中（右键/单击缩略图）的那页
@@ -3388,6 +3456,7 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
         std::wstring cap = Ellipsize(dc, g.fontSmall, FileNameOf(p.name), cellW - 8);
         DrawTxt(dc, g.fontSmall, RGB(0x55, 0x55, 0x55), cx + 4, cy + cellH - g.smallPx - 6, cap);
     }
+    RestoreDC(dc, savedDC);
 
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xDD, 0xDD, 0xDD));
     HGDIOBJ op = SelectObject(dc, pen);
@@ -5438,6 +5507,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             if (x < g.treeW + g.thumbW) {
+                if (ThumbBackHit(x, y)) {
+                    // 点顶部「↑ 返回上级」条：回到上一级文件夹
+                    std::wstring up = ParentOfDir(g.dir);
+                    if (!up.empty()) {
+                        g.dir = up;
+                        LoadDir(up, nullptr);
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    }
+                    return 0;
+                }
                 int idx = ThumbHitTest(x, y);
                 if (idx >= 0) {
                     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -5465,6 +5544,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     g.selIndex = idx;
                     GotoPage(idx);
                 }
+                // 没点中格子 = 在缩略图栏空白处按住，可以上下拖动滚动
+                if (MaxThumbScroll() > 0) {
+                    g.dragThumbPane = 1;
+                    g.dragThumbY0 = y;
+                    g.dragThumbScroll0 = g.thumbScroll;
+                    SetCapture(hwnd);
+                }
                 return 0;
             }
         }
@@ -5483,6 +5569,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.magX = GET_X_LPARAM(lp);
         g.magY = GET_Y_LPARAM(lp);
         if (g.dragSplit) { ApplySplitDrag(GET_X_LPARAM(lp)); return 0; }
+        if (g.dragThumbPane) {
+            int dy = GET_Y_LPARAM(lp) - g.dragThumbY0;
+            int m = MaxThumbScroll();
+            g.thumbScroll = g.dragThumbScroll0 - dy;
+            if (g.thumbScroll < 0) g.thumbScroll = 0;
+            if (g.thumbScroll > m) g.thumbScroll = m;
+            SyncThumbs();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (g.dragPage) {
             int dy = GET_Y_LPARAM(lp) - g.dragY0;
             if (dy > 3 || dy < -3) g.dragMoved = true;
@@ -5501,6 +5597,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONUP: {
         if (g.dragSplit) { EndSplitDrag(); return 0; }
+        if (g.dragThumbPane) {
+            g.dragThumbPane = 0;
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (g.dragPage) {
             g.dragPage = 0;
             ReleaseCapture();
@@ -5517,7 +5619,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             POINT cpt;
             GetCursorPos(&cpt);
             ScreenToClient(hwnd, &cpt);
-            if (g.dragPage) {
+            if (g.dragPage || g.dragThumbPane) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
                 return TRUE;
             }
@@ -5548,12 +5650,36 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int pos = g.scroll;
         int line = g.uiPx * 4;
         switch (wp) {
+        // 三栏模式下方向键在缩略图里走格子（←/→ 左右一格，↑/↓ 上下跳一行）
+        case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
+            if (g.viewMode && !g.pages.empty()) {
+                int cols = ThumbCols();
+                if (cols < 1) cols = 1;
+                int n = (int)g.pages.size();
+                int idx = g.selIndex;
+                if (idx < 0 || idx >= n) idx = TopPageIndex();
+                if (idx < 0) idx = 0;
+                if (wp == VK_LEFT) idx -= 1;
+                else if (wp == VK_RIGHT) idx += 1;
+                else if (wp == VK_UP) idx -= cols;
+                else idx += cols;
+                if (idx < 0) idx = 0;
+                if (idx >= n) idx = n - 1;
+                MultiClear();
+                g.selIndex = idx;
+                g.multiAnchor = idx;
+                ScrollThumbToIndex(idx);
+                GotoPage(idx);
+                return 0;
+            }
+            if (wp == VK_UP) pos -= line;
+            else if (wp == VK_DOWN) pos += line;
+            else return DefWindowProcW(hwnd, msg, wp, lp);
+            break;
         case VK_NEXT: pos += PageAreaH() - line; break;
         case VK_PRIOR: pos -= PageAreaH() - line; break;
         case VK_HOME: pos = 0; break;
         case VK_END: pos = MaxScroll(); break;
-        case VK_DOWN: pos += line; break;
-        case VK_UP: pos -= line; break;
         case VK_ESCAPE:
             if (g.fullscreen) { ToggleFullscreen(); return 0; }
             DestroyWindow(hwnd);
