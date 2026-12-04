@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 连续看图工具 v2.7 —— 漫画 / 图集专用看图器（Windows 7 / Windows 10）
 
@@ -503,7 +503,7 @@ def find_unrar():
              os.path.join(pf86, "WinRAR", "UnRAR.exe"),
              os.path.join(pf, "WinRAR", "Rar.exe"),
              os.path.join(pf86, "WinRAR", "Rar.exe"),
-             r"<工具目录>\WinRAR\UnRAR.exe"],
+             ],
             reg_names=("UnRAR.exe", "Rar.exe"))
         if not found or os.path.basename(found).lower() == "winrar.exe":
             found = (_tool_from_registry("WinRAR.exe", ("UnRAR.exe", "Rar.exe"))
@@ -519,10 +519,10 @@ def find_7z():
         found = find_tool(
             [os.path.join(pf, "7-Zip", "7z.exe"),
              os.path.join(pf86, "7-Zip", "7z.exe"),
-             r"<工具目录>\7-Zip\7z.exe",
-             r"<工具目录>\7-Zip\7z.exe",
-             r"D:\7-Zip\7z.exe",
-             r"C:\7-Zip\7z.exe",
+
+
+
+
              os.path.join(pf, "7-Zip", "7za.exe")],
             reg_names=("7z.exe", "7zFM.exe"))
         if not found or os.path.basename(found).lower() == "7zfm.exe":
@@ -645,7 +645,7 @@ def _extract_external(path, ext, dest):
         seven = find_7z()
         if not seven:
             raise RuntimeError("没有找到 7z.exe，无法解压 7z 压缩包。\n"
-                               "请安装 7-Zip（本机可放在 D:\\tool\\7-Zip）后重试。")
+                               "请安装 7-Zip 后重试（默认路径 Program Files\7-Zip）。")
         cmd = [seven, "x", "-y", "-o" + dest, path]
     flags = 0x08000000 if sys.platform == "win32" else 0
     try:
@@ -2538,7 +2538,7 @@ def main():
     setup_fonts(root, lv)
 
     app = ViewerApp(root)
-    # 支持命令行直接带目录/压缩包：看图工具.exe "D:\漫画\某作品"  /  "D:\漫画\vol1.zip"
+    # 支持命令行直接带目录/压缩包：看图工具.exe "某目录\某作品"  /  "某目录\vol1.zip"
     if len(sys.argv) > 1:
         target = sys.argv[1]
         if os.path.isdir(target):

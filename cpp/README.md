@@ -65,9 +65,9 @@
 
 ## 目录位置
 
-- 主工程：``（源码、构建脚本、third_party、dist 都在这）
+- 主工程放在本地任意目录（源码、构建脚本、third_party、dist 都在工程根下）
 - 图片「打开方式」注册指向 `dist\连续看图C++.exe`（`注册打开方式.ps1` 写 HKCU，无需管理员）
-- D 盘 `PictureViewer-cpp` 保留一份同步的源码与 exe
+- 编译前把 MinGW 的 `mingw64\bin` 加入 PATH，或用环境变量 `MINGW` 指定（`build.bat` 会优先用它）
 
 
 ## v3 相比 v2 新增

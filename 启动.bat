@@ -11,7 +11,6 @@ set "PYEXE="
 
 call :probe "%~dp0python\pythonw.exe"
 if defined PYEXE goto run
-call :probe "<Python 目录>\pythonw.exe"
 if defined PYEXE goto run
 call :probe "C:\Python38\pythonw.exe"
 if defined PYEXE goto run

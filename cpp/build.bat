@@ -2,7 +2,7 @@ chcp 936 >nul
 @echo off
 setlocal
 cd /d "%~dp0"
-set MINGW=mingw64\bin
+if not defined MINGW set MINGW=mingw64\bin
 where g++ >nul 2>nul || set PATH=%MINGW%;%PATH%
 set CXX=g++
 set CC=gcc
