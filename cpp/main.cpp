@@ -2611,6 +2611,20 @@ static void NormalizeSortOnOpen() {
     if (g.sortMode == 2 || g.sortMode == 3) g.sortMode = 0;
 }
 
+// 这次扫描是不是「还是当前这本」（换排序、刷新都会重扫同一个目录 / 包）。
+// 是的话不能动排序 —— 否则刚点「修改时间降序」就被打回名字序，永远排不出时间序。
+static bool ReopeningSameBook(int kind, const std::wstring& p) {
+    if (g.sources.empty() || g.curSrc < 0 || g.curSrc >= (int)g.sources.size()) return false;
+    const Source& s = g.sources[g.curSrc];
+    if (s.kind != kind) return false;
+    std::wstring a = (kind == 0) ? s.path : s.path;
+    std::wstring b = p;
+    while (!a.empty() && (a.back() == L'\\' || a.back() == L'/')) a.pop_back();
+    while (!b.empty() && (b.back() == L'\\' || b.back() == L'/')) b.pop_back();
+    if (a.empty() || b.empty()) return false;
+    return _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
 // 枚举目录内容时要不要跳过这一项：默认跳过「点开头」和带隐藏属性的，
 // 勾了「显示隐藏文件」就一律列出来
 static bool SkipHiddenEntry(const WIN32_FIND_DATAW& fd) {
@@ -3751,9 +3765,10 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     UiScoped op(L"LoadDir 打开目录 " + dir);
     DWORD tLoad = GetTickCount();
     DiagCrumb(L"打开目录 " + dir);
+    bool sameBook = ReopeningSameBook(0, dir);   // 得在 ResetSources 之前问
     ClearPages();
     ResetSources();
-    NormalizeSortOnOpen();      // 新打开一本：排序回到文件名（升序 / 降序）
+    if (!sameBook) NormalizeSortOnOpen();        // 真换了目录才把排序落回文件名；重扫本目录保留当前排序
     g.dir = dir;
     g.rootDir = dir;
     ExpandAncestors(dir);
@@ -3812,9 +3827,10 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
 }
 
 static bool LoadZipFile(const std::wstring& path) {
+    bool sameBook = ReopeningSameBook(1, path);  // 换排序重扫同一个包时，排序得留着
     ClearPages();
     ResetSources();
-    NormalizeSortOnOpen();      // 新打开一个包：排序回到文件名（升序 / 降序）
+    if (!sameBook) NormalizeSortOnOpen();        // 真换了包才落回文件名序
     g.extras.clear();
     g.dir = DirNameOf(path);
     g.arcLabel = FileNameOf(path);
@@ -4041,9 +4057,12 @@ static std::vector<std::wstring> ListSubDirs(const std::wstring& dir) {
         out.push_back(x);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-    // 目录树也跟随「排序」菜单：名字升/降、修改时间升/降
+    // 目录树始终按文件名（自然序）排，不跟缩略图的「修改时间」排序走：
+    // 时间序是给图片挑顺序看的，目录树要的是位置稳定，翻书时别一边看一边换地方
     std::sort(out.begin(), out.end(), [](const GridExtra& a, const GridExtra& b) {
-        return NameLessMode(a.name, a.t, b.name, b.t);
+        bool fa = IsFinalName(a.name), fb = IsFinalName(b.name);
+        if (fa != fb) return !fa;
+        return NaturalCmp(a.name, b.name) < 0;
     });
     std::vector<std::wstring> names;
     names.reserve(out.size());
