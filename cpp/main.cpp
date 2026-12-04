@@ -992,6 +992,8 @@ static void GotoPage(int idx);
 static void UpdateStatusText();
 static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo);
 static void SyncThumbs();
+static void FollowThumbScroll();
+static int TopPageIndex();
 static void SaveConfig();
 static void PaintMagnifier(HDC dc);
 static void ToggleFullscreen();
@@ -1783,7 +1785,25 @@ static void ScrollTo(int pos) {
     g.scroll = pos;
     UpdateScrollBar();
     InvalidateRect(g.hwnd, nullptr, FALSE);
+    FollowThumbScroll();          // 正图往下翻时，缩略图栏跟着滚到同一行
     FeedIfNearEnd();
+}
+
+// 让缩略图栏跟着正图当前顶部那一页走（只在这个调用点做，用户自己滚缩略图时不受影响）
+static void FollowThumbScroll() {
+    if (!g.viewMode || g.pages.empty()) return;
+    int idx = TopPageIndex();
+    if (idx < 0) return;
+    int cols = ThumbCols();
+    if (cols < 1) cols = 1;
+    int want = ((idx + ExtraCount()) / cols) * ThumbCellH();
+    int m = MaxThumbScroll();
+    if (want > m) want = m;
+    if (want < 0) want = 0;
+    if (want == g.thumbScroll) { SyncThumbs(); return; }
+    g.thumbScroll = want;
+    SyncThumbs();
+    InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
 static int TopPageIndex() {
@@ -3511,6 +3531,24 @@ static void ProbeTick() {
     if (done || (g.probeTick % 4) == 0) RelayoutKeepTop();
 }
 
+// 换书/换目录后把左树定位到当前这一本：祖先先展开，再把这一行滚进可视区（尽量居中）
+static void RevealTreePath(const std::wstring& path) {
+    if (path.empty() || g.nodes.empty()) return;
+    int row = -1;
+    for (size_t i = 0; i < g.nodes.size(); i++) {
+        if (_wcsicmp(g.nodes[i].path.c_str(), path.c_str()) == 0) { row = (int)i; break; }
+    }
+    if (row < 0) return;
+    int visH = PageAreaH();
+    if (visH < 1) return;
+    int top = row * g.rowH, bottom = top + g.rowH;
+    if (top >= g.treeScroll && bottom <= g.treeScroll + visH) return;   // 已经在视野里就不动
+    g.treeScroll = top - (visH - g.rowH) / 2;
+    int m = MaxTreeScroll();
+    if (g.treeScroll < 0) g.treeScroll = 0;
+    if (g.treeScroll > m) g.treeScroll = m;
+}
+
 static void AfterLoad(const std::wstring* jumpToName) {
     StartSizeProbe();
     g.selIndex = -1;
@@ -3520,6 +3558,7 @@ static void AfterLoad(const std::wstring* jumpToName) {
     UpdateScrollBar();
     UpdateStatusText();
     BuildTree();
+    RevealTreePath(g.dir);       // 读到下一本 / 上一本时，左树跟着定位到这一本
     InvalidateRect(g.hwnd, nullptr, FALSE);
     SyncVisible();
     SyncThumbs();
@@ -6402,6 +6441,13 @@ static void MaybeAppendNext() {
     SyncVisible();
     SyncThumbs();
     KickThumbs();
+    if (kind == 0) {                 // 接到下一本文件夹：当前书换成它，左树跟着定位并滚到那一行
+        g.dir = next;
+        ExpandAncestors(next);
+        BuildTree();
+        RevealTreePath(next);
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+    }
     g.appending = false;
 }
 
