@@ -5748,8 +5748,102 @@ static void ShowPageMenu(HWND hwnd, int sx, int sy) {
     DestroyMenu(m);
 }
 
+// ---------------------------------------------------------------- 三栏一开，撑到旁边那扇窗口的边界
+// 三栏要塞三个区，窗口常常只有半屏：右边（或左边）往往还摆着浏览器。切三栏时顺手把
+// 本窗口的长边顶到邻窗的边界上——优先往右（右边缘咬住右邻窗的左沿），右边挤不出地方
+// 就反过来往左长（左边缘咬住左邻窗的右沿）；哪边都没邻窗，就铺到当前显示器工作区。
+// 只改宽度，上沿和高度不动；邻窗必须是同一块显示器、垂直方向有重叠、而且真的露在外面。
+namespace {
+struct NeighborCtx {
+    HWND self;
+    HMONITOR mon;
+    RECT selfRc;
+    LONG rightBound;             // 右邻窗左沿（含工作区右边界）
+    LONG leftBound;              // 左邻窗右沿（含工作区左边界）
+};
+
+BOOL CALLBACK FindNeighborProc(HWND h, LPARAM lp) {
+    NeighborCtx* c = (NeighborCtx*)lp;
+    if (h == c->self || !IsWindowVisible(h) || IsIconic(h)) return TRUE;
+    wchar_t cls[64] = { 0 };
+    GetClassNameW(h, cls, 63);
+    if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") ||
+        !wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd"))
+        return TRUE;
+    if (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+    // 没标题的多是工具条、阴影、输入法之类的陪衬窗，别让它们挡住边界
+    wchar_t title[8];
+    if (GetWindowTextW(h, title, 4) <= 0) return TRUE;
+    RECT r;
+    if (!GetWindowRect(h, &r)) return TRUE;
+    if (r.right - r.left < 160 || r.bottom - r.top < 160) return TRUE;   // 忽略小工具窗
+    if (MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != c->mon) return TRUE;
+    // 垂直方向要和本窗口有重叠才算「并排」；上下摞着的不算
+    if (r.bottom <= c->selfRc.top + 16 || r.top >= c->selfRc.bottom - 16) return TRUE;
+
+    LONG cy = c->selfRc.top + (c->selfRc.bottom - c->selfRc.top) / 2;
+    bool isRight = (r.left >= c->selfRc.right - 24);
+    bool isLeft = (r.right <= c->selfRc.left + 24);
+    if (!isRight && !isLeft) return TRUE;
+    // 得真看得见：拿这扇窗靠我们这一侧的边往里 40 像素、本窗口垂直中点上的最顶层窗口来验，
+    // 被别的窗口整块盖住的（比如藏在浏览器后面的计算器）不算，免得窗口只长一点点
+    POINT pt;
+    pt.x = isRight ? (r.left + 40) : (r.right - 40);
+    pt.y = cy;
+    HWND top = WindowFromPoint(pt);
+    if (top) {
+        HWND root = GetAncestor(top, GA_ROOT);
+        if (root != h) return TRUE;
+    }
+    if (isRight) { if (r.left < c->rightBound) c->rightBound = r.left; }
+    else if (r.right > c->leftBound) c->leftBound = r.right;
+    return TRUE;
+}
+} // namespace
+
+static void ExpandForThreePane() {
+    if (!g.hwnd || g.fullscreen) return;
+    if (IsZoomed(g.hwnd) || IsIconic(g.hwnd)) return;        // 已最大化 / 最小化就不折腾
+    RECT rc;
+    if (!GetWindowRect(g.hwnd, &rc)) return;
+    HMONITOR hm = MonitorFromWindow(g.hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hm, &mi)) return;
+
+    NeighborCtx c;
+    c.self = g.hwnd; c.mon = hm; c.selfRc = rc;
+    c.rightBound = mi.rcWork.right; c.leftBound = mi.rcWork.left;
+    EnumWindows(FindNeighborProc, (LPARAM)&c);
+
+    const LONG GAP = 8;                                       // 留 8 像素缝，别贴死
+    const LONG kNeed = 120;                                   // 少于这么多就别挪了，不值当
+    const LONG kMinW = 820;                                   // 撑完至少得有这么宽，三个区才看得清
+
+    // 往右：右边缘顶到右邻窗左沿
+    LONG rightEdge = c.rightBound - GAP;
+    if (rightEdge > mi.rcWork.right) rightEdge = mi.rcWork.right;
+    LONG gainR = rightEdge - rc.right;
+    if (gainR >= kNeed && rightEdge - rc.left >= kMinW) {
+        BOOL ok = SetWindowPos(g.hwnd, nullptr, rc.left, rc.top, rightEdge - rc.left, rc.bottom - rc.top,
+                               SWP_NOZORDER | SWP_NOACTIVATE);
+        LogL(L"[expand] right to=" + std::to_wstring(rightEdge) + L" ok=" + std::to_wstring(ok ? 1 : 0));
+        return;
+    }
+    // 往左：左边缘顶到左邻窗右沿，右边缘不动
+    LONG leftEdge = c.leftBound + GAP;
+    if (leftEdge < mi.rcWork.left) leftEdge = mi.rcWork.left;
+    LONG gainL = rc.left - leftEdge;
+    if (gainL >= kNeed && rc.right - leftEdge >= kMinW) {
+        BOOL ok = SetWindowPos(g.hwnd, nullptr, leftEdge, rc.top, rc.right - leftEdge, rc.bottom - rc.top,
+                               SWP_NOZORDER | SWP_NOACTIVATE);
+        LogL(L"[expand] left to=" + std::to_wstring(leftEdge) + L" ok=" + std::to_wstring(ok ? 1 : 0));
+    }
+}
+
 static void ToggleViewMode() {
     g.viewMode = g.viewMode ? 0 : 1;
+    if (g.viewMode) ExpandForThreePane();                     // 进三栏先把自己撑开
     LayoutPages();
     int m = MaxScroll();
     if (g.scroll > m) g.scroll = m;
