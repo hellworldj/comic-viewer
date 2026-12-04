@@ -1321,7 +1321,25 @@ static bool WebpProbeSize(const std::vector<unsigned char>& data, int* w, int* h
     return WebPGetInfo(data.data(), data.size(), w, h) != 0;
 }
 
+static bool GifDecodeBitmap(const std::vector<unsigned char>& data, Com<IWICBitmap>& bmp);
+
+static bool IsGifExt(const Page& p) {
+    if (LowerExt(p.name) == L"gif") return true;
+    if (LowerExt(p.fsPath) == L"gif") return true;
+    if (LowerExt(p.fmt) == L"gif") return true;
+    return false;
+}
+
 static bool DecodePage(const Page& p, int targetW, int orient, int band, Dib& out) {
+    if (IsGifExt(p)) {
+        // gif 用自带的解码器取首帧：WIC 的 gif 帧不带偏移、透明区还画成黑块
+        std::vector<unsigned char> data;
+        if (PageImageBytes(p, data)) {
+            Com<IWICBitmap> bmp;
+            if (GifDecodeBitmap(data, bmp))
+                return DecodeFrameEx(bmp.p, targetW, orient, p.rot, band, p.bandDispH, p.dispH, out);
+        }
+    }
     if (IsWebpPage(p)) {
         std::vector<unsigned char> data;
         if (PageImageBytes(p, data)) {
@@ -1473,7 +1491,10 @@ static void WorkerLoop() {
                         int dw = d.w, dh = d.h;       // 必须在移动之前取宽高，否则被搬空成 0
                         pg.dib.Free();
                         pg.dib = d;
-                        pg.decodedW = ok ? dw : 0;
+                        // decodedW 记「按哪一档目标宽解出来的」，不能用解出来的像素宽：
+                        // 小图（gif、图标）按原像素解出来比请求窄，PageReady 就永远判不齐，
+                        // 于是解一次 → 重排一次 → 再解一次，界面直接卡成假死。
+                        pg.decodedW = ok ? (job.targetW > 0 ? job.targetW : dw) : 0;
                         pg.decW = ok ? dw : 0;
                         pg.decH = ok ? dh : 0;
                         pg.failed = !ok;
@@ -1879,6 +1900,317 @@ static void SyncThumbs() {
     g.cv.notify_all();
 }
 
+// ---------------------------------------------------------------- 自带 GIF 逐帧解码
+// 系统 WIC 把 gif 帧切成"局部小矩形"，偏移藏在 /imgdesc 里（无名项、取不出来），
+// 靠它合帧必然错位。所以自己按 GIF89a 解：LZW 展开索引 + 按 disposal 合成到整块画布。
+struct GifAnim {
+    std::vector<unsigned char> data;
+    size_t pos;
+    size_t afterHeader;
+    int W, H;
+    int gplCount;                    // 全局调色板颜色数（0 = 没有）
+    unsigned char gpl[768];
+    std::vector<unsigned char> canvas;   // BGRA，整幅画布
+    std::vector<unsigned char> snap;     // disposal=3 用的备份
+    int pendDisposal;
+    int pendL, pendT, pendR, pendB;
+    bool hasPend;
+    bool eof;
+    int delayMs;
+    GifAnim() : pos(0), afterHeader(0), W(0), H(0), gplCount(0), pendDisposal(0),
+                pendL(0), pendT(0), pendR(0), pendB(0), hasPend(false), eof(false), delayMs(100) {}
+};
+
+static bool GifSkipSubBlocks(GifAnim& a) {
+    while (a.pos < a.data.size()) {
+        unsigned char n = a.data[a.pos++];
+        if (!n) return true;
+        a.pos += n;
+    }
+    a.eof = true;
+    return false;
+}
+
+static bool GifCollectSubBlocks(GifAnim& a, std::vector<unsigned char>& out) {
+    out.clear();
+    while (a.pos < a.data.size()) {
+        unsigned char n = a.data[a.pos++];
+        if (!n) return true;
+        if (a.pos + n > a.data.size()) break;
+        out.insert(out.end(), a.data.begin() + a.pos, a.data.begin() + a.pos + n);
+        a.pos += n;
+    }
+    a.eof = true;
+    return false;
+}
+
+// 标准 GIF LZW 展开；npix = 本帧像素数（宽 × 高）
+static bool GifLzw(const unsigned char* src, size_t n, int minCode, int npix, std::vector<unsigned char>& out) {
+    if (!src || npix <= 0 || minCode < 2 || minCode > 11) return false;
+    out.assign((size_t)npix, 0);
+    int clear = 1 << minCode;
+    int eoi = clear + 1;
+    int codeSize = minCode + 1;
+    int next = eoi + 1;
+    std::vector<int> prefix(4096, -1), suffix(4096, 0);
+    std::vector<unsigned char> stack(4096, 0);
+    for (int i = 0; i < clear && i < 4096; i++) suffix[i] = (unsigned char)i;
+
+    size_t bitPos = 0;
+    int written = 0;
+    int old = -1;
+    unsigned char first = 0;
+    bool haveOld = false;
+    while (written < npix) {
+        int code = 0;
+        bool gotBit = false;
+        for (int b = 0; b < codeSize; b++) {
+            size_t byte = (bitPos + (size_t)b) >> 3;
+            if (byte >= n) { gotBit = false; break; }
+            if ((src[byte] >> ((bitPos + (size_t)b) & 7)) & 1) code |= (1 << b);
+            gotBit = true;
+        }
+        if (!gotBit) break;
+        bitPos += (size_t)codeSize;
+        if (code == clear) {
+            codeSize = minCode + 1;
+            next = eoi + 1;
+            old = -1;
+            haveOld = false;
+            continue;
+        }
+        if (code == eoi) break;
+        int sp = 0, c = 0;
+        unsigned char firstOfCode = 0;
+        if (!haveOld) {
+            if (code >= clear || code >= 4096) break;
+            out[written++] = suffix[code];
+            first = suffix[code];
+            old = code;
+            haveOld = true;
+            continue;
+        }
+        if (code < next) {
+            c = code;
+        } else {
+            stack[sp++] = first;
+            c = old;
+        }
+        while (c >= clear && sp < 4095) {
+            if (c >= next) { sp = -1; break; }
+            stack[sp++] = suffix[c];
+            c = prefix[c];
+        }
+        if (sp < 0) break;
+        if (c >= 0 && c < 4096) stack[sp++] = suffix[c];
+        firstOfCode = stack[sp - 1];
+        for (int k = sp - 1; k >= 0 && written < npix; k--) out[written++] = stack[k];
+        if (next < 4096) {
+            prefix[next] = old;
+            suffix[next] = firstOfCode;
+            next++;
+            if (next == (1 << codeSize) && codeSize < 12) codeSize++;
+        }
+        first = firstOfCode;
+        old = code;
+    }
+    return written > 0;
+}
+
+static bool GifAnimLoad(GifAnim& a, std::vector<unsigned char>& bytes) {
+    a.data.swap(bytes);
+    a.pos = 0;
+    a.eof = false;
+    a.hasPend = false;
+    a.pendDisposal = 0;
+    a.delayMs = 100;
+    a.snap.clear();
+    if (a.data.size() < 14) return false;
+    if (a.data[0] != 'G' || a.data[1] != 'I' || a.data[2] != 'F') return false;
+    a.W = a.data[6] | (a.data[7] << 8);
+    a.H = a.data[8] | (a.data[9] << 8);
+    int packed = a.data[10];
+    a.gplCount = (packed & 0x80) ? (1 << ((packed & 7) + 1)) : 0;
+    a.pos = 13;
+    if (a.gplCount > 0) {
+        size_t need = (size_t)a.gplCount * 3;
+        if (a.pos + need > a.data.size()) return false;
+        memcpy(a.gpl, &a.data[a.pos], need);
+        a.pos += need;
+    }
+    if (a.W <= 0 || a.H <= 0 || a.W > 20000 || a.H > 20000) return false;
+    a.afterHeader = a.pos;
+    a.canvas.assign((size_t)a.W * a.H * 4, 0);
+    return true;
+}
+
+static void GifAnimRewind(GifAnim& a) {
+    a.pos = a.afterHeader;
+    a.eof = false;
+    a.hasPend = false;
+    a.pendDisposal = 0;
+    a.delayMs = 100;
+    a.snap.clear();
+    std::fill(a.canvas.begin(), a.canvas.end(), (unsigned char)0);
+}
+
+static bool GifAnimDrawFrame(GifAnim& a, int gceDelay, int gceTrans, int gceDisposal, bool hasGce) {
+    if (a.pos + 9 > a.data.size()) return false;
+    int left = a.data[a.pos] | (a.data[a.pos + 1] << 8);
+    int top = a.data[a.pos + 2] | (a.data[a.pos + 3] << 8);
+    int fw = a.data[a.pos + 4] | (a.data[a.pos + 5] << 8);
+    int fh = a.data[a.pos + 6] | (a.data[a.pos + 7] << 8);
+    int packed = a.data[a.pos + 8];
+    a.pos += 9;
+    unsigned char lct[768];
+    int lctCount = 0;
+    if (packed & 0x80) {
+        lctCount = 1 << ((packed & 7) + 1);
+        if (a.pos + (size_t)lctCount * 3 > a.data.size()) return false;
+        memcpy(lct, &a.data[a.pos], (size_t)lctCount * 3);
+        a.pos += (size_t)lctCount * 3;
+    }
+    bool interlace = (packed & 0x40) != 0;
+    if (fw <= 0 || fh <= 0 || a.pos >= a.data.size()) return false;
+    int minCode = a.data[a.pos++];
+    std::vector<unsigned char> comp;
+    if (!GifCollectSubBlocks(a, comp)) return false;
+    std::vector<unsigned char> idx((size_t)fw * fh, 0);
+    if (!GifLzw(comp.data(), comp.size(), minCode, fw * fh, idx)) return false;
+
+    // 上一帧的 disposal 在新帧画上去之前生效
+    if (a.hasPend) {
+        if (a.pendDisposal == 2) {
+            for (int y = a.pendT; y < a.pendB; y++) {
+                if (y < 0 || y >= a.H) continue;
+                unsigned char* row = &a.canvas[(size_t)y * a.W * 4];
+                int x0 = a.pendL < 0 ? 0 : a.pendL;
+                int x1 = a.pendR > a.W ? a.W : a.pendR;
+                if (x1 > x0) memset(row + (size_t)x0 * 4, 0, (size_t)(x1 - x0) * 4);
+            }
+        } else if (a.pendDisposal == 3 && a.snap.size() == a.canvas.size()) {
+            a.canvas = a.snap;
+        }
+        a.hasPend = false;
+    }
+    if (gceDisposal == 3) a.snap = a.canvas;
+
+    const unsigned char* pal = (lctCount > 0) ? lct : a.gpl;
+    int palCount = (lctCount > 0) ? lctCount : a.gplCount;
+
+    std::vector<int> order;
+    order.reserve((size_t)fh);
+    if (interlace) {
+        static const int start[4] = { 0, 4, 2, 1 };
+        static const int step[4] = { 8, 8, 4, 2 };
+        for (int p = 0; p < 4; p++)
+            for (int y = start[p]; y < fh; y += step[p]) order.push_back(y);
+    } else {
+        for (int y = 0; y < fh; y++) order.push_back(y);
+    }
+
+    int x0 = left < 0 ? 0 : left;
+    int y0 = top < 0 ? 0 : top;
+    int x1 = left + fw > a.W ? a.W : left + fw;
+    int y1 = top + fh > a.H ? a.H : top + fh;
+    for (size_t k = 0; k < order.size(); k++) {
+        int dy = top + order[k];
+        if (dy < y0 || dy >= y1) continue;
+        const unsigned char* src = &idx[(size_t)order[k] * fw];
+        unsigned char* dst = &a.canvas[(size_t)dy * a.W * 4];
+        for (int x = x0; x < x1; x++) {
+            int sx = x - left;
+            int ci = src[sx];
+            if (hasGce && ci == gceTrans) continue;      // 透明像素保持底下的内容
+            if (ci >= palCount) ci = 0;
+            unsigned char* d = dst + (size_t)x * 4;
+            d[0] = pal[ci * 3 + 2];   // B
+            d[1] = pal[ci * 3 + 1];   // G
+            d[2] = pal[ci * 3 + 0];   // R
+            d[3] = 255;
+        }
+    }
+
+    a.pendL = x0; a.pendT = y0; a.pendR = x1; a.pendB = y1;
+    a.pendDisposal = gceDisposal;
+    a.hasPend = true;
+    a.delayMs = (gceDelay > 0) ? gceDelay * 10 : 100;
+    if (a.delayMs < 20) a.delayMs = 20;
+    return true;
+}
+
+// 解下一帧；返回 false 表示这轮放完了（调用方自行 rewind）
+static bool GifAnimNext(GifAnim& a) {
+    if (a.canvas.empty()) return false;
+    int gceDelay = 0, gceTrans = -1, gceDisposal = 0;
+    bool hasGce = false;
+    while (a.pos < a.data.size()) {
+        unsigned char b = a.data[a.pos++];
+        if (b == 0x21) {
+            if (a.pos >= a.data.size()) break;
+            unsigned char label = a.data[a.pos++];
+            if (label == 0xF9) {
+                if (a.pos >= a.data.size()) break;
+                unsigned char n = a.data[a.pos++];
+                if (n >= 4 && a.pos + 4 <= a.data.size()) {
+                    unsigned char p = a.data[a.pos];
+                    gceDelay = a.data[a.pos + 1] | (a.data[a.pos + 2] << 8);
+                    gceTrans = a.data[a.pos + 3];
+                    gceDisposal = (p >> 2) & 7;
+                    hasGce = (p & 1) != 0;
+                }
+                a.pos += n;
+                GifSkipSubBlocks(a);
+            } else {
+                GifSkipSubBlocks(a);
+            }
+            continue;
+        }
+        if (b == 0x2C) return GifAnimDrawFrame(a, gceDelay, gceTrans, gceDisposal, hasGce);
+        if (b == 0x3B) { a.eof = true; return false; }
+    }
+    a.eof = true;
+    return false;
+}
+
+// 画布是 BGRA，透明处按白底合成：StretchDIBits 不认 alpha，直接画会出黑块
+static void GifFlattenWhite(const GifAnim& a, std::vector<unsigned char>& out) {
+    int W = a.W, H = a.H;
+    out.assign((size_t)W * H * 4, 0);
+    const unsigned char* s = a.canvas.data();
+    unsigned char* d = out.data();
+    for (size_t i = 0, n = (size_t)W * H; i < n; i++) {
+        int al = s[i * 4 + 3];
+        unsigned char* o = d + i * 4;
+        if (al >= 255) {
+            o[0] = s[i * 4 + 0]; o[1] = s[i * 4 + 1]; o[2] = s[i * 4 + 2];
+        } else {
+            int inv = 255 - al;
+            o[0] = (unsigned char)((s[i * 4 + 0] * al + 255 * inv) / 255);
+            o[1] = (unsigned char)((s[i * 4 + 1] * al + 255 * inv) / 255);
+            o[2] = (unsigned char)((s[i * 4 + 2] * al + 255 * inv) / 255);
+        }
+        o[3] = 255;
+    }
+}
+
+static bool GifDecodeBitmap(const std::vector<unsigned char>& data, Com<IWICBitmap>& bmp) {
+    if (!g_wic || data.empty()) return false;
+    GifAnim a;
+    std::vector<unsigned char> copy = data;
+    if (!GifAnimLoad(a, copy)) return false;
+    if (!GifAnimNext(a)) return false;
+    std::vector<unsigned char> flat;
+    GifFlattenWhite(a, flat);
+    if (getenv("READER_LOG")) {
+        size_t vis = 0;
+        for (size_t i = 0; i < (size_t)a.W * a.H; i++) if (a.canvas[i * 4 + 3]) vis++;
+    }
+    return SUCCEEDED(g_wic->CreateBitmapFromMemory((UINT)a.W, (UINT)a.H, GUID_WICPixelFormat32bppBGRA,
+                                                   (UINT)(a.W * 4),
+                                                   (UINT)((size_t)a.W * a.H * 4), flat.data(), &bmp));
+}
+
 // ---------------------------------------------------------------- 动画 webp 播放
 // 只播"当前视野最上面那页"的动画：滚走/换页会自动换目标，碰到非动画就停。
 struct AnimPlayer {
@@ -1986,6 +2318,141 @@ static void AnimTick() {
     if (!d) { AnimClose(); return; }
     g_anim.nextTick = GetTickCount() + (DWORD)d;
     InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------- gif 播放
+// 视野里的 gif 页一起动（最多 4 页），滚走的自动收掉。自己合成帧，不依赖 WIC 的 gif 帧。
+struct GifPlay {
+    GifAnim gif;
+    Dib cur;
+    DWORD nextTick;
+    GifPlay() : nextTick(0) {}
+};
+static std::map<int, GifPlay*> g_gifs;
+static std::set<int> g_gifFail;      // 读过但不是动图（单帧 gif）或读不出来的页，别每 40ms 重读
+
+static bool IsGifPage(const Page& p) {
+    if (LowerExt(p.name) == L"gif" || LowerExt(p.fsPath) == L"gif" || LowerExt(p.fmt) == L"gif") return true;
+    return false;
+}
+
+static bool GifBuildDib(int idx, GifPlay& pl) {
+    if (idx < 0 || idx >= (int)g.pages.size() || !g_wic) return false;
+    Page& p = g.pages[idx];
+    int W = pl.gif.W, H = pl.gif.H;
+    if (W <= 0 || H <= 0) return false;
+    int tw = p.dispW > 16 ? p.dispW : 16;
+    // 画布是 BGRA，透明处先按白底合成：StretchDIBits 不认 alpha，直接画会出黑块
+    std::vector<unsigned char> flat;
+    GifFlattenWhite(pl.gif, flat);
+    Com<IWICBitmap> bmp;
+    if (FAILED(g_wic->CreateBitmapFromMemory((UINT)W, (UINT)H, GUID_WICPixelFormat32bppBGRA,
+                                             (UINT)(W * 4),
+                                             (UINT)((size_t)W * H * 4), flat.data(), &bmp)))
+        return false;
+    Dib out;
+    if (!DecodeFrameEx(bmp.p, tw, p.orientation, p.rot, -1, 0, 0, out)) return false;
+    pl.cur.Free();
+    pl.cur = out;
+    return true;
+}
+
+static GifPlay* GifPlayOpen(int idx) {
+    Page& p = g.pages[idx];
+    if (p.bandCount > 0) return nullptr;
+    std::vector<unsigned char> bytes;
+    if (!PageImageBytes(p, bytes)) { LogL(L"gif open fail: read " + std::to_wstring(idx)); return nullptr; }
+    GifPlay* pl = new GifPlay();
+    if (!GifAnimLoad(pl->gif, bytes)) { delete pl; LogL(L"gif open fail: parse " + std::to_wstring(idx)); return nullptr; }
+    if (!GifAnimNext(pl->gif)) { delete pl; LogL(L"gif open fail: frame1 " + std::to_wstring(idx)); return nullptr; }
+    // 解到第 2 帧才算动图；单帧 gif 就让它继续走静态那套
+    if (!GifAnimNext(pl->gif)) { delete pl; return nullptr; }
+    if (!GifBuildDib(idx, *pl)) { delete pl; LogL(L"gif open fail: dib " + std::to_wstring(idx)); return nullptr; }
+    pl->nextTick = GetTickCount() + (DWORD)pl->gif.delayMs;
+    return pl;
+}
+
+static void GifCloseAll() {
+    for (std::map<int, GifPlay*>::iterator it = g_gifs.begin(); it != g_gifs.end(); ++it) {
+        it->second->cur.Free();
+        delete it->second;
+    }
+    g_gifs.clear();
+}
+
+static void InvalidatePageRect(int idx) {
+    if (!g.hwnd || idx < 0 || idx >= (int)g.pages.size()) return;
+    Page& p = g.pages[idx];
+    int paneX = AreaX(), paneW = AreaW();
+    int y = p.y - g.scroll;
+    int ax = paneX + (paneW - p.dispW) / 2;
+    if (ax < paneX) ax = paneX;
+    RECT r = { ax, y, ax + p.dispW, y + p.dispH };
+    InvalidateRect(g.hwnd, &r, FALSE);
+}
+
+static bool GifPageVisible(int i) {
+    if (i < 0 || i >= (int)g.pages.size()) return false;
+    Page& p = g.pages[i];
+    int top = g.scroll, bottom = g.scroll + PageAreaH();
+    if (p.y < bottom && p.y + p.dispH > top) return true;
+    if (g.viewMode) {   // 三栏模式下缩略图格子里露出来的也算「看得见」
+        int cellH = ThumbCellH() > 0 ? ThumbCellH() : 1;
+        int cols = ThumbCols() > 0 ? ThumbCols() : 1;
+        int gridH = PageAreaH() - ThumbBackH();
+        if (gridH < 1) gridH = 1;
+        int r0 = g.thumbScroll / cellH;
+        int r1 = (g.thumbScroll + gridH) / cellH + 1;
+        int row = (i + ExtraCount()) / cols;
+        if (row >= r0 && row <= r1) return true;
+    }
+    return false;
+}
+
+static void GifTick() {
+    if (!g.hwnd || !IsWindowVisible(g.hwnd)) return;
+    if (g.pages.empty()) { if (!g_gifs.empty()) GifCloseAll(); return; }
+    DWORD now = GetTickCount();
+
+    // 1) 看得见的 gif 页开播（缩略图格子露出来的也算）
+    for (size_t i = 0; i < g.pages.size() && g_gifs.size() < 6; i++) {
+        Page& p = g.pages[i];
+        if (!GifPageVisible((int)i)) continue;
+        if (!IsGifPage(p) || p.bandCount > 0) continue;
+        if (g_gifs.count((int)i) || g_gifFail.count((int)i)) continue;
+        GifPlay* pl = GifPlayOpen((int)i);
+        if (pl) {
+            g_gifs[(int)i] = pl;
+        } else {
+            g_gifFail.insert((int)i);
+        }
+    }
+
+    // 2) 到点的播放器推下一帧；滚出视野的收掉
+    std::vector<int> drop;
+    for (std::map<int, GifPlay*>::iterator it = g_gifs.begin(); it != g_gifs.end(); ++it) {
+        int idx = it->first;
+        GifPlay* pl = it->second;
+        if (!IsGifPage(g.pages[idx]) || !GifPageVisible(idx)) { drop.push_back(idx); continue; }
+        if ((long long)(now - pl->nextTick) < 0) continue;
+        if (!GifAnimNext(pl->gif)) {
+            GifAnimRewind(pl->gif);        // 放完一轮，从头再来
+            if (!GifAnimNext(pl->gif)) { drop.push_back(idx); continue; }
+        }
+        if (GifBuildDib(idx, *pl)) {
+            pl->nextTick = now + (DWORD)pl->gif.delayMs;
+            if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+        } else {
+            drop.push_back(idx);
+        }
+    }
+    for (size_t k = 0; k < drop.size(); k++) {
+        std::map<int, GifPlay*>::iterator it = g_gifs.find(drop[k]);
+        if (it == g_gifs.end()) continue;
+        it->second->cur.Free();
+        delete it->second;
+        g_gifs.erase(it);
+    }
 }
 
 static void Evict() {
@@ -2627,7 +3094,9 @@ static void ProbeRange(std::vector<Page>& pages) {
             out.push_back(p);
             continue;
         }
-        bool multi = frames > 1 && (p.fmt == L"GIF" || p.fmt == L"TIF" || p.fmt == L"TIFF" || p.fmt == L"WEBP");
+        // GIF 不再拆成多页：整页交给自带的 gif 播放器逐帧动起来；
+        // tif 多页和动画 webp 仍按帧铺开
+        bool multi = frames > 1 && (p.fmt == L"TIF" || p.fmt == L"TIFF" || p.fmt == L"WEBP");
         if (multi) {
             for (int f = 0; f < frames; f++) {
                 Page q = p;
@@ -2657,6 +3126,8 @@ static void ProbeAppend(std::vector<Page>& pages, size_t from) {
 
 static void ClearPages() {
     AnimClose();
+    GifCloseAll();
+    g_gifFail.clear();
     g_anim.failIdx = -99;
     g.totalImgs = 0;
     g.probeNext = -1;
@@ -4063,11 +4534,13 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
         int iy = cy + 6;
         bool drew = false;
         std::unique_lock<std::mutex> lk(g.m);
-        if (p.thumb.bits) {
+        std::map<int, GifPlay*>::iterator gpi = g_gifs.find(i);
+        Dib* th = (gpi != g_gifs.end() && gpi->second->cur.bits) ? &gpi->second->cur : &p.thumb;
+        if (th->bits) {
             // 先按原图宽高比等比塞进格子（contain），四个边留白；
             // 要是缩完某一边不到格子的一半，那图就细得像根线了，
             // 这时改成「等比放大 + 居中裁掉两边」，让缩略图始终占满格子一半以上。
-            double k = (double)p.thumb.w / (p.thumb.h > 0 ? p.thumb.h : 1);
+            double k = (double)th->w / (th->h > 0 ? th->h : 1);
             int dw, dh;
             if (k > (double)imgW / (double)imgH) {
                 dw = imgW;
@@ -4085,15 +4558,15 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
             int fit = g.thumbFit;
             if (fit < 0 || fit > 3) fit = 3;
             if (fit == 3 && areaRatio < 0.40) {
-                DrawDibCrop(dc, ix, iy, imgW, imgH, p.thumb);      // 最佳宽高比 + 极端比例：铺满格子
+                DrawDibCrop(dc, ix, iy, imgW, imgH, *th);           // 最佳宽高比 + 极端比例：铺满格子
             } else if (fit == 2) {
-                DrawDibFillWidth(dc, ix, iy, imgW, imgH, p.thumb); // 保持窗口宽度：宽度铺满，高的部分裁掉
+                DrawDibFillWidth(dc, ix, iy, imgW, imgH, *th);      // 保持窗口宽度：宽度铺满，高的部分裁掉
             } else {
                 int cx2 = 0, cy2 = 0, dw2 = dw, dh2 = dh;
                 if (fit == 1) {
                     // 保持原图比例：小图不放大，按原图像素显示；大图照比例缩小
                     int nw = p.natW, nh = p.natH;
-                    if (nw <= 0 || nh <= 0) { nw = p.thumb.w; nh = p.thumb.h; }
+                    if (nw <= 0 || nh <= 0) { nw = th->w; nh = th->h; }
                     double s = (double)nw / (double)(nh > 0 ? nh : 1);
                     if ((double)nw <= (double)imgW && (double)nh <= (double)imgH) {
                         dw2 = nw < imgW ? nw : imgW;
@@ -4103,7 +4576,7 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
                 }
                 cx2 = ix + (imgW - dw2) / 2;
                 cy2 = iy + (imgH - dh2) / 2;
-                DrawDib(dc, cx2, cy2, dw2, dh2, p.thumb);          // 适应窗口 / 保持原图比例：完整显示
+                DrawDib(dc, cx2, cy2, dw2, dh2, *th);              // 适应窗口 / 保持原图比例：完整显示
             }
             drew = true;
         }
@@ -4165,11 +4638,16 @@ static void PaintPages(HDC dc, int x0, int y0, int w, int h) {
         FillRect(dc, &r, (HBRUSH)GetStockObject(WHITE_BRUSH));
 
         int drawn = 0;   // 0=没画 1=整页画出 2=画出部分分片
+        std::map<int, GifPlay*>::iterator gi = g_gifs.find((int)i);
+        if (gi != g_gifs.end() && gi->second->cur.bits && p.bandCount == 0) {
+            DrawDib(dc, ax, y, p.dispW, p.dispH, gi->second->cur);
+            drawn = 1;
+        }
         bool animPage = (g_anim.pageIdx == (int)i && g_anim.frame.bits && p.bandCount == 0);
-        if (animPage) {
+        if (!drawn && animPage) {
             DrawDib(dc, ax, y, p.dispW, p.dispH, g_anim.frame);
             drawn = 1;
-        } else {
+        } else if (!drawn) {
             std::unique_lock<std::mutex> lk(g.m);
             if (p.bandCount > 0 && !p.bands.empty()) {
                 for (int b = 0; b < (int)p.bands.size(); b++) {
@@ -6063,8 +6541,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowTextW(hwnd, buf);
             return 0;
         }
-        if (wp == 8) {          // 动画 webp 播放（当前页）
+        if (wp == 8) {          // 动画 webp / gif 播放（视野内的动图）
             AnimTick();
+            GifTick();
             return 0;
         }
         if (wp == 9) {          // 幻灯片翻页
