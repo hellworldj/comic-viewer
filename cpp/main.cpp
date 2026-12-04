@@ -2618,6 +2618,28 @@ static void NormalizeSortOnOpen() {
     if (g.sortMode == 2 || g.sortMode == 3) g.sortMode = 0;
 }
 
+// 每个文件夹「离开时」用的排序记下来，回到上一层时照原样还回去：
+// 上层按修改时间排的，进子文件夹看了几张纯图（自动变文件名序），返回来还是修改时间序。
+static std::map<std::wstring, int> g_dirSort;
+
+static std::wstring DirSortKey(const std::wstring& d) {
+    std::wstring k = d;
+    while (!k.empty() && (k.back() == L'\\' || k.back() == L'/')) k.pop_back();
+    for (size_t i = 0; i < k.size(); i++) k[i] = towlower(k[i]);
+    return k;
+}
+
+static void DirSortRemember(const std::wstring& dir, int mode) {
+    if (dir.empty()) return;
+    g_dirSort[DirSortKey(dir)] = mode;
+}
+
+// 没记过返回 -1（调用方就沿用当前排序）
+static int DirSortRecall(const std::wstring& dir) {
+    std::map<std::wstring, int>::const_iterator it = g_dirSort.find(DirSortKey(dir));
+    return (it == g_dirSort.end()) ? -1 : it->second;
+}
+
 // 这次扫描是不是「还是当前这本」（换排序、刷新都会重扫同一个目录 / 包）。
 // 是的话不能动排序 —— 否则刚点「修改时间降序」就被打回名字序，永远排不出时间序。
 static bool ReopeningSameBook(int kind, const std::wstring& p) {
@@ -2639,6 +2661,23 @@ static bool SkipHiddenEntry(const WIN32_FIND_DATAW& fd) {
     if (fd.cFileName[0] == L'.') return true;
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) return true;
     return false;
+}
+
+// 这一层里还有没有子文件夹 / 压缩包。有 = 「还有下一层」的那种目录，进去时排序保持不动；
+// 没有 = 纯图片的一层，进去就按文件名排。找到第一个就停，几千个文件也不慢。
+static bool HasChildEntries(const std::wstring& dir) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool found = false;
+    do {
+        if (fd.cFileName[0] == L'.' && fd.cFileName[1] == 0) continue;
+        if (SkipHiddenEntry(fd)) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { found = true; break; }
+        if (IsArchiveName(fd.cFileName)) { found = true; break; }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return found;
 }
 
 // 这次扫描是不是「从子目录点返回上级回到父目录」。返回上级只是往上看一层，
@@ -3786,9 +3825,27 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     DiagCrumb(L"打开目录 " + dir);
     bool sameBook = ReopeningSameBook(0, dir);   // 得在 ResetSources 之前问
     bool goUp = !sameBook && GoingUpToParent(dir);   // 返回上级：排序留着
+    // 离开当前目录前，把它当时的排序记下来，等会儿返回上一层要按原样还回去
+    std::wstring prevDir;
+    if (!sameBook && !g.sources.empty() && g.curSrc >= 0 && g.curSrc < (int)g.sources.size() &&
+        g.sources[g.curSrc].kind == 0)
+        prevDir = g.sources[g.curSrc].path;
     ClearPages();
     ResetSources();
-    if (!sameBook && !goUp) NormalizeSortOnOpen(); // 真换了目录才把排序落回文件名；重扫本目录 / 返回上级都保留当前排序
+    if (!sameBook) {
+        if (!prevDir.empty()) DirSortRemember(prevDir, g.sortMode);
+        if (goUp) {
+            int back = DirSortRecall(dir);                 // 回上一层：还原那一层原来的排序
+            if (back >= 0) g.sortMode = back;
+        } else if (!HasChildEntries(dir)) {
+            NormalizeSortOnOpen();                         // 纯图片的一层：文件名序
+        }
+        // 目录里还有子文件夹：进去时保持当前排序（文件夹始终排在最上面）
+        DiagCrumb(L"排序=" + std::to_wstring(g.sortMode) + L" sameBook=" + std::to_wstring(sameBook ? 1 : 0) +
+                  L" up=" + std::to_wstring(goUp ? 1 : 0));
+        LogL(L"[sort] dir=" + dir + L" mode=" + std::to_wstring(g.sortMode) +
+             L" up=" + std::to_wstring(goUp ? 1 : 0) + L" same=" + std::to_wstring(sameBook ? 1 : 0));
+    }
     g.dir = dir;
     g.rootDir = dir;
     ExpandAncestors(dir);
@@ -3848,9 +3905,17 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
 
 static bool LoadZipFile(const std::wstring& path) {
     bool sameBook = ReopeningSameBook(1, path);  // 换排序重扫同一个包时，排序得留着
+    // 进压缩包前把外层目录当时的排序记下来，返回上级时还回去
+    std::wstring prevDir;
+    if (!sameBook && !g.sources.empty() && g.curSrc >= 0 && g.curSrc < (int)g.sources.size() &&
+        g.sources[g.curSrc].kind == 0)
+        prevDir = g.sources[g.curSrc].path;
     ClearPages();
     ResetSources();
-    if (!sameBook) NormalizeSortOnOpen();        // 真换了包才落回文件名序
+    if (!sameBook) {
+        if (!prevDir.empty()) DirSortRemember(prevDir, g.sortMode);
+        NormalizeSortOnOpen();        // 真换了包才落回文件名序
+    }
     g.extras.clear();
     g.dir = DirNameOf(path);
     g.arcLabel = FileNameOf(path);
