@@ -994,6 +994,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo);
 static void SyncThumbs();
 static void FollowThumbScroll();
 static int TopPageIndex();
+static void Evict();
 static void SaveConfig();
 static void PaintMagnifier(HDC dc);
 static void ToggleFullscreen();
@@ -1836,12 +1837,12 @@ static bool PageReady(Page& p, int want) {
 
 static void SyncVisible() {
     if (g.pages.empty()) return;
+    Evict();                 // 先把屏幕外的大图释放掉，否则下面按内存预算一算就超，页永远投不出去
     int top = g.scroll, bottom = g.scroll + PageAreaH();
     int ahead = g.batch > 0 ? g.batch : 6;
     long long budget = 700LL * 1000 * 1000;
     long long used = 0;
-    std::unique_lock<std::mutex> lk(g.m);
-    if ((int)g.pendPage.size() != (int)g.pages.size())
+    std::unique_lock<std::mutex> lk(g.m);    if ((int)g.pendPage.size() != (int)g.pages.size())
         g.pendPage.assign(g.pages.size(), 0);
     for (size_t i = 0; i < g.pages.size(); i++) {
         used += g.pages[i].dib.Bytes();
@@ -1867,13 +1868,14 @@ static void SyncVisible() {
         if (PageReady(p, want)) continue;
         if (p.failed) continue;
         if (g.pendPage[i]) continue;
+        bool force = (int)i == firstVis;      // 当前顶部这一页不看预算，必须读出来
         if (p.bandCount > 0) {
             for (int b = 0; b < p.bandCount; b++) {
                 if (b >= (int)p.bandReady.size()) continue;
                 if (p.bandReady[b]) continue;
                 if (b < (int)p.bandPend.size() && p.bandPend[b]) continue;
                 long long need = (long long)want * kBandDispH * 4;
-                if (used + need > budget) break;
+                if (!force && used + need > budget) continue;
                 used += need;
                 p.bandPend[b] = 1;
                 Job jb = { (int)i, 0, want, g.gen, b };
@@ -1881,7 +1883,7 @@ static void SyncVisible() {
             }
         } else {
             long long need = (long long)want * want * 4;
-            if (used + need > budget) break;
+            if (!force && used + need > budget) continue;
             used += need;
             g.pendPage[i] = 1;
             Job jb = { (int)i, 0, want, g.gen, -1 };
@@ -1918,6 +1920,35 @@ static void SyncThumbs() {
         g.q.push_back(jb);
     }
     g.cv.notify_all();
+}
+
+// 兜底自愈：顶部这一页还没解出来，队列里却没有它的任务（标志位卡住 / 任务被丢弃）
+// 就清掉卡住的标志重投一遍。正常流程走不到这里，走到会往 log 记一行。
+static void HealCurrentPage() {
+    if (!PanesShown() || g.pages.empty()) return;
+    int idx = TopPageIndex();
+    if (idx < 0 || idx >= (int)g.pages.size()) return;
+    bool queued = false, stuck = false;
+    {
+        std::unique_lock<std::mutex> lk(g.m);
+        Page& p = g.pages[idx];
+        int want = p.dispW < 16 ? 16 : p.dispW;
+        if (PageReady(p, want) || p.failed) return;
+        for (size_t k = 0; k < g.q.size(); k++)
+            if (g.q[k].kind == 0 && g.q[k].idx == idx) { queued = true; break; }
+        bool pend = idx < (int)g.pendPage.size() && g.pendPage[idx] != 0;
+        bool bandPend = false;
+        for (size_t b = 0; b < p.bandPend.size(); b++) if (p.bandPend[b]) bandPend = true;
+        if ((pend || bandPend) && !queued) {
+            if (idx < (int)g.pendPage.size()) g.pendPage[idx] = 0;
+            for (size_t b = 0; b < p.bandPend.size(); b++) p.bandPend[b] = 0;
+            stuck = true;
+        }
+    }
+    if (queued) return;
+    LogL(stuck ? L"heal page: stuck flag idx=" + std::to_wstring(idx)
+              : L"heal page: requeue idx=" + std::to_wstring(idx));
+    SyncVisible();
 }
 
 // ---------------------------------------------------------------- 自带 GIF 逐帧解码
@@ -3205,14 +3236,25 @@ static int QueueThumbJobs(int maxCount) {
     for (size_t i = 0; i < g.pages.size(); i++) used += g.pages[i].thumb.Bytes();
     if (used > 120LL * 1000 * 1000) return 0;   // 缩略图内存上限（约 120MB）
     int queued = 0;
-    for (size_t i = 0; i < g.pages.size() && queued < maxCount; i++) {
-        Page& p = g.pages[i];
-        if (p.thumb.hbm || p.thumbFailed) continue;
-        if (g.pendThumb[i]) continue;
-        g.pendThumb[i] = 2;
-        Job jb = { (int)i, 1, ThumbTargetW(p), g.gen, -1 };
-        g.q.push_back(jb);
-        queued++;
+    // 从「现在看的地方」往外铺，而不是永远从第 0 页开始铺：
+    // 300 页的大目录滚到第 40 页时，从 0 开始铺等于把解码线程全花在看不见的页上。
+    int center = TopPageIndex();
+    if (center < 0) center = 0;
+    int n = (int)g.pages.size();
+    for (int d = 0; d < n && queued < maxCount; d++) {
+        for (int sgn = 0; sgn < 2 && queued < maxCount; sgn++) {
+            if (d == 0 && sgn == 1) continue;
+            int i = sgn == 0 ? center + d : center - d;
+            if (i < 0 || i >= n) continue;
+            if (d > 100) continue;              // 只铺当前页 ±100，再远就等滚过去现缩
+            Page& p = g.pages[i];
+            if (p.thumb.hbm || p.thumbFailed) continue;
+            if (g.pendThumb[i]) continue;
+            g.pendThumb[i] = 2;
+            Job jb = { i, 1, ThumbTargetW(p), g.gen, -1 };
+            g.q.push_back(jb);
+            queued++;
+        }
     }
     if (queued) g.cv.notify_all();
     return queued;
@@ -3221,6 +3263,17 @@ static int QueueThumbJobs(int maxCount) {
 // 每秒一拍：先让缩略图栏多长出 20 格（页表跟着目录走），再缩 20 张
 static void ThumbFeedTick() {
     if (!g.hwnd || !g.viewMode || g.pages.empty()) return;
+    // 当前这张整页还没解出来时，先别往队列里灌缩略图：
+    // 300 页的大目录一开就铺满缩略图，解码线程被占满，正图就一直「读取中」。
+    {
+        int idx = TopPageIndex();
+        if (idx >= 0 && idx < (int)g.pages.size()) {
+            std::unique_lock<std::mutex> lk(g.m);
+            Page& p = g.pages[idx];
+            int want = p.dispW < 16 ? 16 : p.dispW;
+            if (!PageReady(p, want)) return;
+        }
+    }
     if (!g.feedDone) {
         int keepScroll = g.scroll, keepThumb = g.thumbScroll;
         FeedMore(20);
@@ -6590,6 +6643,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 8) {          // 动画 webp / gif 播放（视野内的动图）
             AnimTick();
             GifTick();
+            // 每 ~320ms 查一次：顶部这一页是不是卡在「读取中」且没人去读了
+            static int healTick = 0;
+            if (++healTick >= 8) { healTick = 0; HealCurrentPage(); }
             return 0;
         }
         if (wp == 9) {          // 幻灯片翻页
