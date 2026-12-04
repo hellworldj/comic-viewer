@@ -2641,6 +2641,18 @@ static bool SkipHiddenEntry(const WIN32_FIND_DATAW& fd) {
     return false;
 }
 
+// 这次扫描是不是「从子目录点返回上级回到父目录」。返回上级只是往上看一层，
+// 不算打开新书，排序得原样留着（不然刚按修改时间排好，往上翻一层就全乱回文件名序）。
+static bool GoingUpToParent(const std::wstring& newDir) {
+    if (g.sources.empty() || g.curSrc < 0 || g.curSrc >= (int)g.sources.size()) return false;
+    std::wstring par = ParentOfDir(g.sources[g.curSrc].path);
+    std::wstring b = newDir;
+    while (!par.empty() && (par.back() == L'\\' || par.back() == L'/')) par.pop_back();
+    while (!b.empty() && (b.back() == L'\\' || b.back() == L'/')) b.pop_back();
+    if (par.empty() || b.empty()) return false;
+    return _wcsicmp(par.c_str(), b.c_str()) == 0;
+}
+
 // 只列图片文件名（按当前排序规则），不取大小，纯字符串活儿，几千个文件也很快
 static bool ListImageNames(const std::wstring& dir, std::vector<std::wstring>& names) {
     names.clear();
@@ -3773,9 +3785,10 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     DWORD tLoad = GetTickCount();
     DiagCrumb(L"打开目录 " + dir);
     bool sameBook = ReopeningSameBook(0, dir);   // 得在 ResetSources 之前问
+    bool goUp = !sameBook && GoingUpToParent(dir);   // 返回上级：排序留着
     ClearPages();
     ResetSources();
-    if (!sameBook) NormalizeSortOnOpen();        // 真换了目录才把排序落回文件名；重扫本目录保留当前排序
+    if (!sameBook && !goUp) NormalizeSortOnOpen(); // 真换了目录才把排序落回文件名；重扫本目录 / 返回上级都保留当前排序
     g.dir = dir;
     g.rootDir = dir;
     ExpandAncestors(dir);
