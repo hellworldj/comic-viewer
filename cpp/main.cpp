@@ -158,6 +158,24 @@ static void OpDone(const std::wstring& what, DWORD t0, DWORD limitMs = 400) {
                                L"  当前操作=" + DiagOpText());
 }
 
+// 界面线程当前在干什么：卡死日志里直接写出来，不用再猜是哪个函数把界面堵住了
+static std::mutex g_uiOpM;
+static std::wstring g_uiOp;
+static void UiOp(const std::wstring& s) {
+    std::unique_lock<std::mutex> lk(g_uiOpM);
+    g_uiOp = s;
+}
+static void UiOpDone() { std::unique_lock<std::mutex> lk(g_uiOpM); g_uiOp.clear(); }
+static std::wstring UiOpText() { std::unique_lock<std::mutex> lk(g_uiOpM); return g_uiOp; }
+
+// 只在界面线程用：进函数记一笔，出去清掉；嵌套时只记最外层那个
+static int g_uiOpDepth = 0;
+struct UiScoped {
+    bool own;
+    explicit UiScoped(const std::wstring& s) { own = (g_uiOpDepth++ == 0); if (own) UiOp(s); }
+    ~UiScoped() { if (--g_uiOpDepth == 0 && own) UiOpDone(); }
+};
+
 // 界面卡死看门狗：UI 线程每秒打一次心跳，连续 4 秒没心跳就记一条，并带上当时在干什么
 static DWORD WINAPI DiagWatchdog(LPVOID) {
     DWORD lastLog = 0;
@@ -169,8 +187,8 @@ static DWORD WINAPI DiagWatchdog(LPVOID) {
         DWORD gap = now - hb;
         if (gap > 4000 && hb != lastLog) {
             lastLog = hb;
-            DiagAppend(L"stall.log", NowStamp() + L" [UI 无响应 " + std::to_wstring(gap) + L" ms] 当前操作=" +
-                                       DiagOpText());
+            DiagAppend(L"stall.log", NowStamp() + L" [UI 无响应 " + std::to_wstring(gap) + L" ms] 界面操作=" +
+                                       UiOpText() + L"  后台操作=" + DiagOpText());
         }
     }
 }
@@ -664,9 +682,10 @@ struct Page {
     int bandsDone;
     Dib thumb;
     bool thumbFailed;
+    int probePend;          // 尺寸探测已投到后台，等结果回来
     Page() : zipIdx(-1), zipArc(-1), srcIdx(0), frameIdx(0), rot(0), natW(0), natH(0),
              orientation(1), failed(false), dispW(0), dispH(0), y(0), decW(0), decH(0), decodedW(0),
-             bandCount(0), bandDispH(0), bandsDone(0), thumbFailed(false) {}
+             bandCount(0), bandDispH(0), bandsDone(0), thumbFailed(false), probePend(0) {}
 
     int effW() const { return (rot & 1) ? natH : natW; }
     int effH() const { return (rot & 1) ? natW : natH; }
@@ -1385,6 +1404,8 @@ static bool DecodePage(const Page& p, int targetW, int orient, int band, Dib& ou
 }
 
 // ---------------------------------------------------------------- 解码线程
+static bool ProbeOneRaw(Page& p, int& frames);   // 只读文件头拿尺寸
+
 static void WorkerLoop() {
     // 解码线程必须自己初始化 COM：WIC 是 COM 组件，不初始化的话每次调用都要
     // 走一遍隐式跨 apartment 的慢路径，一张 4000×3000 的照片能卡好几秒，
@@ -1399,8 +1420,11 @@ static void WorkerLoop() {
             // 取任务：整页（kind=0）永远优先于缩略图。以前是一条 FIFO 混排，
             // 缩略图栏一次能投几十个任务，当前这张大图排在队尾，就一直「读取中」。
             size_t pick = 0;
-            for (size_t k = 0; k < g.q.size(); k++)
-                if (g.q[k].kind == 0) { pick = k; break; }
+            int bestPri = 99;
+            for (size_t k = 0; k < g.q.size(); k++) {
+                int pri = g.q[k].kind == 0 ? 0 : (g.q[k].kind == 2 ? 1 : 2);   // 正图 > 尺寸探测 > 缩略图
+                if (pri < bestPri) { bestPri = pri; pick = k; if (pri == 0) break; }
+            }
             job = g.q[pick];
             g.q.erase(g.q.begin() + pick);
             // 缩略图任务不再按「在不在可见区」丢弃：后台铺满本来就是有意去缩屏幕外的格子。
@@ -1422,8 +1446,38 @@ static void WorkerLoop() {
             if (job.gen != g.gen || job.idx < 0 || job.idx >= (int)g.pages.size()) continue;
         }
 
-        Page src;               // 只带来源信息，整页拷贝会连位图一起搬
+        // 尺寸探测：只读文件头，不画图。放在后台线程做，界面线程就不再碰慢盘。
+        if (job.kind == 2) {
+            Page cp;
+            {
+                std::unique_lock<std::mutex> lk(g.m);
+                if (job.gen != g.gen || job.idx < 0 || job.idx >= (int)g.pages.size()) continue;
+                Page& pg = g.pages[job.idx];
+                if (pg.natW > 0 || pg.natH > 0) { pg.probePend = 0; continue; }
+                cp.fsPath = pg.fsPath; cp.zipIdx = pg.zipIdx; cp.zipArc = pg.zipArc;
+                cp.name = pg.name; cp.fmt = pg.fmt; cp.sizeText = pg.sizeText;
+            }
+            int frames = 1;
+            DWORD tp = GetTickCount();
+            bool ok = ProbeOneRaw(cp, frames);
+            OpDone(L"探尺寸(后台) " + (cp.fsPath.empty() ? cp.name : cp.fsPath), tp, 350);
+            {
+                std::unique_lock<std::mutex> lk(g.m);
+                if (job.gen == g.gen && job.idx >= 0 && job.idx < (int)g.pages.size()) {
+                    Page& pg = g.pages[job.idx];
+                    pg.probePend = 0;
+                    if (ok && cp.natW > 0 && cp.natH > 0) {
+                        pg.natW = cp.natW; pg.natH = cp.natH; pg.orientation = cp.orientation;
+                    } else if (pg.natW <= 0 && pg.natH <= 0) {
+                        pg.natW = 400; pg.natH = 600;    // 探不出来就按 4:3 占位，别留 0 把版面撑坏
+                    }
+                }
+            }
+            PostMessageW(g.hwnd, WM_APP + 6, (WPARAM)job.idx, 0);
+            continue;
+        }
         std::wstring cacheKey;
+        Page src;               // 只带来源信息，整页拷贝会连位图一起搬
         {
             std::unique_lock<std::mutex> lk(g.m);
             if (job.gen != g.gen || job.idx >= (int)g.pages.size()) continue;
@@ -3003,6 +3057,7 @@ static bool ListZipImages(int arc, std::vector<Page>& out) {
 // 每次换目录重探一遍就会「未响应」。这里把探到的原始宽高按「路径+文件大小」存盘，
 // 下次进同一个目录直接命中，不用再碰磁盘。
 static std::map<std::wstring, long long> g_szc;   // key -> w | h<<16 | orient<<32
+static std::mutex g_szcM;      // g_szc 既被界面线程查、也被后台探测线程写，得加锁
 static bool g_szcLoaded = false;
 static bool g_szcDirty = false;
 
@@ -3031,6 +3086,7 @@ static void SizeCacheSave() {
     if (!g_szcDirty) return;
     FILE* f = nullptr;
     if (_wfopen_s(&f, SizeCachePath().c_str(), L"wb") != 0 || !f) return;
+    std::unique_lock<std::mutex> lk(g_szcM);
     int n = (int)g_szc.size();
     fwrite(&n, 4, 1, f);
     for (auto& kv : g_szc) {
@@ -3047,6 +3103,7 @@ static std::wstring SizeKeyOf(const Page& p) { return p.fsPath + L"|" + p.sizeTe
 
 static bool SizeCacheApply(Page& p) {
     if (p.fsPath.empty() || p.sizeText.empty()) return false;
+    std::unique_lock<std::mutex> lk(g_szcM);
     auto it = g_szc.find(SizeKeyOf(p));
     if (it == g_szc.end()) return false;
     long long v = it->second;
@@ -3063,6 +3120,7 @@ static void SizeCacheStore(const Page& p) {
     int h = p.natH > 0xFFFF ? 0xFFFF : p.natH;
     long long v = (long long)w | ((long long)h << 16) | ((long long)(p.orientation & 0xF) << 32);
     std::wstring k = SizeKeyOf(p);
+    std::unique_lock<std::mutex> lk(g_szcM);
     auto it = g_szc.find(k);
     if (it != g_szc.end() && it->second == v) return;
     g_szc[k] = v;
@@ -3135,12 +3193,23 @@ static bool ProbeOneRaw(Page& p, int& frames) {
     return true;
 }
 
+static bool NeedSyncProbe(const Page& p) {
+    // 只有「必须知道帧数才能拆页」的格式才在界面线程同步读文件头；
+    // jpg/png/gif 之类不查尺寸也能先按 4:3 占位，交给后台线程慢慢补。
+    return p.fmt == L"TIF" || p.fmt == L"TIFF" || p.fmt == L"WEBP";
+}
+
 static void ProbeRange(std::vector<Page>& pages) {
+    UiScoped op(L"ProbeRange 探尺寸");
     std::vector<Page> out;
     out.reserve(pages.size());
     for (size_t i = 0; i < pages.size(); i++) {
         Page p = pages[i];
         int frames = 1;
+        if (!NeedSyncProbe(p) && !SizeCacheApply(p)) {
+            out.push_back(p);       // 尺寸先留空，ProbeTick 会把探测任务投给后台线程
+            continue;
+        }
         if (!ProbeOne(p, frames)) {
             out.push_back(p);
             continue;
@@ -3170,8 +3239,7 @@ static void ProbeAppend(std::vector<Page>& pages, size_t from) {
     for (size_t i = from; i < pages.size(); i++) {
         Page& p = pages[i];
         if (p.natW > 0 && p.natH > 0) continue;
-        int frames = 1;
-        ProbeOne(p, frames);
+        SizeCacheApply(p);          // 命中缓存就直接用；没命中留给后台 ProbeTick，别在界面线程读盘
     }
 }
 
@@ -3537,24 +3605,26 @@ static void RelayoutKeepTop() {
     InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
-// 尺寸探测：小目录一次探完；大目录（尤其慢盘）先探前 48 页把界面交出来，
-// 剩下的交给计时器一小批一小批地探，探一批重排一次版面。
+// 尺寸探测：打开目录时只查缓存（纯内存），一个文件头都不在界面线程读；
+// 没命中的页由计时器投给后台线程慢慢补。慢盘上「打开就卡成无响应」主要就是这里。
 static void StartSizeProbe() {
     SizeCacheLoad();
     int n = (int)g.pages.size();
-    int fast = n <= 48 ? n : 48;
-    for (int i = 0; i < fast; i++) {
+    int miss = 0;
+    for (int i = 0; i < n; i++) {
         Page& p = g.pages[i];
         if (p.natW > 0 && p.natH > 0) continue;
-        int frames = 1;
-        ProbeOne(p, frames);
+        if (!SizeCacheApply(p)) miss++;
     }
-    g.probeNext = fast;
+    g.probeNext = 0;
     g.probeTotal = n;
     g.probeTick = 0;
-    if (fast < n && g.hwnd) SetTimer(g.hwnd, 13, 20, nullptr);
+    if (miss > 0 && g.hwnd) SetTimer(g.hwnd, 13, 20, nullptr);
 }
 
+// 尺寸探测：界面线程只「查缓存 + 投任务」，真正开文件读头的活交给后台解码线程。
+// 以前是在界面线程里 WIC 开文件，慢盘（外接盘/休眠盘）上一张就能卡住界面几秒，
+// 连续几张就是「无响应」→ Windows 直接把进程杀掉。
 static void ProbeTick() {
     int n = (int)g.pages.size();
     if (g.probeNext < 0 || g.probeTotal <= 0 || g.probeNext >= g.probeTotal || g.probeNext >= n) {
@@ -3562,26 +3632,31 @@ static void ProbeTick() {
         g.probeNext = -1;
         return;
     }
-    DWORD t0 = GetTickCount();
     int i = g.probeNext;
-    while (i < g.probeTotal && i < n) {
-        Page& p = g.pages[i];
-        if (p.natW > 0 || p.natH > 0) { i++; continue; }
-        int frames = 1;
-        ProbeOne(p, frames);
-        i++;
-        if (GetTickCount() - t0 > 90) break;    // 慢盘上一批别啃太久，把消息还给界面
+    int enq = 0;
+    {
+        std::unique_lock<std::mutex> lk(g.m);
+        while (i < g.probeTotal && i < n && enq < 6) {
+            if (g.q.size() >= 30) break;        // 后台队列积压就先别继续投
+            Page& p = g.pages[i];
+            if (p.natW > 0 || p.natH > 0) { i++; continue; }
+            if (p.probePend) { i++; continue; }
+            if (SizeCacheApply(p)) { i++; continue; }     // 缓存命中，纯内存，不碰盘
+            p.probePend = 1;
+            Job jb = { i, 2, 0, g.gen, -1 };
+            g.q.push_back(jb);
+            i++; enq++;
+        }
     }
+    if (enq) g.cv.notify_all();
     g.probeNext = i;
     g.probeTick++;
     bool done = (i >= g.probeTotal || i >= n);
     if (done) {
         if (g.hwnd) KillTimer(g.hwnd, 13);
         g.probeNext = -1;
-        SizeCacheSave();
     }
-    // 每 4 批（约 80~100ms）校正一次版面，既不会明显跳，也不会让高度差攒太久
-    if (done || (g.probeTick % 4) == 0) RelayoutKeepTop();
+    // 版面不用每拍重排：探测结果回来时（WM_APP+6）会重排一次
 }
 
 // 换书/换目录后把左树定位到当前这一本：祖先先展开，再把这一行滚进可视区（尽量居中）
@@ -3666,6 +3741,7 @@ static void NoImagesText(const std::wstring& what) {
 }
 
 static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
+    UiScoped op(L"LoadDir 打开目录 " + dir);
     DWORD tLoad = GetTickCount();
     DiagCrumb(L"打开目录 " + dir);
     ClearPages();
@@ -4243,6 +4319,7 @@ static std::vector<std::pair<std::wstring, std::wstring>> QuickAccessItems() {
 }
 
 static void BuildTree() {
+    UiScoped op(L"BuildTree 建目录树");
     DWORD tBuild = GetTickCount();
     g.nodes.clear();
 
@@ -4785,6 +4862,7 @@ static void PaintPages(HDC dc, int x0, int y0, int w, int h) {
 static void DumpBack();   // 调试用，定义在后
 
 static void PaintAll(HWND hwnd) {
+    UiScoped uiOp(L"PaintAll 绘制");
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
     if (g.clientW <= 0 || g.clientH <= 0) { EndPaint(hwnd, &ps); return; }
@@ -7101,6 +7179,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int mx = MaxScroll();
         g.scroll = keep > mx ? mx : keep;
         InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_APP + 6: {      // 后台探回来一页尺寸：只有落在眼皮底下的才需要立刻重排版
+        int idx = (int)wp;
+        static int szcSaveN = 0;
+        if (idx >= g.visPageFirst - 4 && idx <= g.visPageLast + 12) {
+            int keep = g.scroll;
+            LayoutPages();
+            int mx = MaxScroll();
+            g.scroll = keep > mx ? mx : keep;
+            SyncVisible();
+            SyncThumbs();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (++szcSaveN >= 32 || g.probeNext < 0) { szcSaveN = 0; SizeCacheSave(); }
         return 0;
     }
 
