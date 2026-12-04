@@ -791,6 +791,9 @@ struct App {
     int pageGap;       // 页与页之间的间距（像素，0 = 紧贴）
     int sortMode;      // 排序：0 名字升 1 名字降 2 修改时间升 3 修改时间降
     int viewMode;      // 0 单栏 1 三栏
+    int pane3Pct;      // 三栏窗口宽度占工作区的百分比（0 = 不按百分比，用记忆位置或自动撑开）
+    RECT rect1, rect3; // 单栏 / 三栏各自的窗口位置，来回切换时各归各的
+    bool hasRect1, hasRect3;
     int treeW, thumbW;
     bool treeWUser, thumbWUser;    // 宽度是否由用户手拖过（拖过的就不再随字号重算）
     int dragSplit;                 // 正在拖的分隔条：0 无 1 树/缩略图之间 2 缩略图/正图之间
@@ -875,14 +878,18 @@ struct App {
     App() : hwnd(nullptr), totalH(0), scroll(0), clientW(0), clientH(0), statusH(26),
             fontLevel(2), batch(10), autoExif(false), mode(0), fixedW(1400),
             orgSep(7), orgKeep(1), pageGap(8),
-            viewMode(0), treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
+            viewMode(0), pane3Pct(0), hasRect1(false), hasRect3(false),
+            treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
             dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbSb(0), dragThumbSbDy(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), multiAnchor(-1),
             treeScroll(0), thumbScroll(0),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
             stHint(L"滚轮连续看图 · 双击切三栏 · 右键出菜单 · 拖图片/压缩包进来直接打开"),
             curSrc(0), continueNext(false), showHidden(false), rememberLast(false), appending(false), zoomPct(100), posPage(0),
-            pendingRestore(true) {}
+            pendingRestore(true) {
+        ZeroMemory(&rect1, sizeof(rect1));
+        ZeroMemory(&rect3, sizeof(rect3));
+    }
 };
 
 static App g;
@@ -5050,6 +5057,26 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", g.orgSep); WritePrivateProfileStringW(L"app", L"orgsep", b, f.c_str());
     swprintf(b, 64, L"%d", g.orgKeep); WritePrivateProfileStringW(L"app", L"orgkeep", b, f.c_str());
     swprintf(b, 64, L"%d", g.pageGap); WritePrivateProfileStringW(L"app", L"gap", b, f.c_str());
+    // 三栏宽度按工作区百分比（0 = 不用百分比）；单栏 / 三栏各自的窗口位置分开记，
+    // 来回切模式各回各的位置，单栏永远贴着最右边，不被三栏的宽度带走
+    swprintf(b, 64, L"%d", g.pane3Pct); WritePrivateProfileStringW(L"app", L"pane3pct", b, f.c_str());
+    RECT cr;
+    if (GetWindowRect(g.hwnd, &cr) && !IsIconic(g.hwnd) && !IsZoomed(g.hwnd)) {
+        if (g.viewMode) g.rect3 = cr; else g.rect1 = cr;
+        if (g.viewMode) g.hasRect3 = true; else g.hasRect1 = true;
+    }
+    if (g.hasRect1) {
+        swprintf(b, 64, L"%d", g.rect1.left);  WritePrivateProfileStringW(L"win", L"s1x", b, f.c_str());
+        swprintf(b, 64, L"%d", g.rect1.top);   WritePrivateProfileStringW(L"win", L"s1y", b, f.c_str());
+        swprintf(b, 64, L"%d", g.rect1.right - g.rect1.left);  WritePrivateProfileStringW(L"win", L"s1w", b, f.c_str());
+        swprintf(b, 64, L"%d", g.rect1.bottom - g.rect1.top);  WritePrivateProfileStringW(L"win", L"s1h", b, f.c_str());
+    }
+    if (g.hasRect3) {
+        swprintf(b, 64, L"%d", g.rect3.left);  WritePrivateProfileStringW(L"win", L"p3x", b, f.c_str());
+        swprintf(b, 64, L"%d", g.rect3.top);   WritePrivateProfileStringW(L"win", L"p3y", b, f.c_str());
+        swprintf(b, 64, L"%d", g.rect3.right - g.rect3.left);  WritePrivateProfileStringW(L"win", L"p3w", b, f.c_str());
+        swprintf(b, 64, L"%d", g.rect3.bottom - g.rect3.top);  WritePrivateProfileStringW(L"win", L"p3h", b, f.c_str());
+    }
 }
 
 static int IniInt(const wchar_t* sec, const wchar_t* key, int def) {
@@ -5072,6 +5099,28 @@ static void LoadConfig() {
     g.mode = IniInt(L"app", L"mode", 0);
     g.fixedW = IniInt(L"app", L"width", 1400);
     g.viewMode = 0;   // 启动一律「浏览图」单栏，需要三栏双击/右键切换
+    // 三栏宽度：占工作区百分比（0 = 不用）；单栏 / 三栏的窗口位置分别记着，切模式各回各的
+    g.pane3Pct = IniInt(L"app", L"pane3pct", 0);
+    if (g.pane3Pct < 0) g.pane3Pct = 0;
+    if (g.pane3Pct > 95) g.pane3Pct = 95;
+    {
+        int w = IniInt(L"win", L"p3w", 0), h = IniInt(L"win", L"p3h", 0);
+        if (w > 400 && h > 300) {
+            g.rect3.left = IniInt(L"win", L"p3x", 0);
+            g.rect3.top = IniInt(L"win", L"p3y", 0);
+            g.rect3.right = g.rect3.left + w;
+            g.rect3.bottom = g.rect3.top + h;
+            g.hasRect3 = true;
+        }
+        w = IniInt(L"win", L"s1w", 0); h = IniInt(L"win", L"s1h", 0);
+        if (w > 400 && h > 300) {
+            g.rect1.left = IniInt(L"win", L"s1x", 0);
+            g.rect1.top = IniInt(L"win", L"s1y", 0);
+            g.rect1.right = g.rect1.left + w;
+            g.rect1.bottom = g.rect1.top + h;
+            g.hasRect1 = true;
+        }
+    }
     g.posPage = IniInt(L"app", L"pos", 0);
     g.continueNext = IniInt(L"app", L"comic", 0) != 0;   // 漫画模式默认关：读完这本就停
     g.showHidden = IniInt(L"app", L"hidden", 0) != 0;    // 隐藏文件默认不列
@@ -5860,9 +5909,82 @@ static void ExpandForThreePane() {
     }
 }
 
+// 切三栏 / 单栏时在按 WM_SIZE 的自动重排，避免同一次切换排两遍版面导致画面抖
+static bool g_inToggle = false;
+
+// 切模式前先把当前窗口位置记到对应那一格里（单栏归 rect1、三栏归 rect3），
+// 这样来回按 TAB 各回各的位置，单栏不会被三栏的宽度带到中间去。
+static void RememberModeRect() {
+    if (!g.hwnd || g.fullscreen || IsIconic(g.hwnd) || IsZoomed(g.hwnd)) return;
+    RECT r;
+    if (!GetWindowRect(g.hwnd, &r)) return;
+    if (r.right - r.left < 400 || r.bottom - r.top < 300) return;
+    if (g.viewMode) { g.rect3 = r; g.hasRect3 = true; }
+    else { g.rect1 = r; g.hasRect1 = true; }
+}
+
+// 按当前模式把窗口摆回去：三栏优先用记忆位置，其次用配置里的「占工作区百分比」，
+// 两者都没有才退回「撑到邻窗边界」的自动逻辑；单栏永远贴工作区右边，高度沿用记下的。
+static void ApplyModeRect() {
+    if (!g.hwnd || g.fullscreen) return;
+    if (IsIconic(g.hwnd) || IsZoomed(g.hwnd)) return;
+
+    RECT work = { 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0))
+        work.right = GetSystemMetrics(SM_CXSCREEN), work.bottom = GetSystemMetrics(SM_CYSCREEN), work.left = work.top = 0;
+    LONG ww = work.right - work.left, wh = work.bottom - work.top;
+
+    RECT cur;
+    if (!GetWindowRect(g.hwnd, &cur)) return;
+
+    LONG x = cur.left, y = cur.top, w = cur.right - cur.left, h = cur.bottom - cur.top;
+    bool decided = false;
+
+    if (g.viewMode) {
+        if (g.hasRect3 && g.rect3.right - g.rect3.left >= 500 && g.rect3.bottom - g.rect3.top >= 400) {
+            x = g.rect3.left; y = g.rect3.top;
+            w = g.rect3.right - g.rect3.left; h = g.rect3.bottom - g.rect3.top;
+            decided = true;
+        } else if (g.pane3Pct >= 25) {
+            w = ww * g.pane3Pct / 100;                     // 三栏占屏幕宽度的百分比
+            h = wh;
+            x = work.left + (ww - w) / 2;                   // 居中摆，左右都留点余地
+            y = work.top;
+            decided = true;
+        }
+        if (!decided) { ExpandForThreePane(); return; }     // 什么都没配：按邻窗边界自动撑
+    } else {
+        if (g.hasRect1 && g.rect1.bottom - g.rect1.top >= 300) {
+            h = g.rect1.bottom - g.rect1.top; y = g.rect1.top;
+            if (g.rect1.right - g.rect1.left >= 360) w = g.rect1.right - g.rect1.left;
+            decided = true;
+        }
+        x = work.right - w;                                 // 单栏永远贴最右边
+    }
+    if (!decided && !g.viewMode) { /* 单栏没记忆就保持原宽度，只把它推回右边 */ }
+
+    if (w > ww) w = ww;
+    if (h > wh) h = wh;
+    if (w < 360) w = 360;
+    if (h < 300) h = 300;
+    if (y < work.top) y = work.top;
+    if (y + h > work.bottom) y = work.bottom - h;
+    if (x < work.left) x = work.left;
+    if (x + w > work.right) x = work.right - w;
+    if (x == cur.left && y == cur.top && w == cur.right - cur.left && h == cur.bottom - cur.top) return;
+    SetWindowPos(g.hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    LogL(L"[mode] view=" + std::to_wstring(g.viewMode) + L" rect=" + std::to_wstring(x) + L"," +
+         std::to_wstring(y) + L" " + std::to_wstring(w) + L"x" + std::to_wstring(h));
+}
+
 static void ToggleViewMode() {
+    RememberModeRect();                                        // 先记住当前这一屏的位置
     g.viewMode = g.viewMode ? 0 : 1;
-    if (g.viewMode) ExpandForThreePane();                     // 进三栏先把自己撑开
+    // 摆窗口会触发 WM_SIZE，那边本来要整屏重排一次；这里先按住，等下面统一排一次，
+    // 省得同一帧里排两遍、画面抖一下
+    g_inToggle = true;
+    ApplyModeRect();
+    g_inToggle = false;
     LayoutPages();
     int m = MaxScroll();
     if (g.scroll > m) g.scroll = m;
@@ -6803,7 +6925,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE: {
         g.clientW = LOWORD(lp);
         g.clientH = HIWORD(lp);
-        if (wp != SIZE_MINIMIZED) {
+        if (wp != SIZE_MINIMIZED && !g_inToggle) {
             ClampPanes();
             LayoutPages();
             int m = MaxScroll();
