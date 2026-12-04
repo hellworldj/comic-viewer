@@ -1,0 +1,4 @@
+build/
+*.jks
+*.apk
+app/libs/*.jar
