@@ -2604,6 +2604,13 @@ static bool NameLessMode(const std::wstring& a, unsigned long long at,
     return NaturalCmp(a, b) < 0;                  // 修改时间相同就按名字定序，保证稳定
 }
 
+// 打开一本新的书（文件夹 / 压缩包）时，排序统一回落到「文件名升序」：
+// 时间排序只是当次用的，换一本就回到名字序，新打开的缩略图永远从 p01 / 0001 开头；
+// 已经手动选了名字降序的保持降序，不打断。
+static void NormalizeSortOnOpen() {
+    if (g.sortMode == 2 || g.sortMode == 3) g.sortMode = 0;
+}
+
 // 枚举目录内容时要不要跳过这一项：默认跳过「点开头」和带隐藏属性的，
 // 勾了「显示隐藏文件」就一律列出来
 static bool SkipHiddenEntry(const WIN32_FIND_DATAW& fd) {
@@ -3746,6 +3753,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     DiagCrumb(L"打开目录 " + dir);
     ClearPages();
     ResetSources();
+    NormalizeSortOnOpen();      // 新打开一本：排序回到文件名（升序 / 降序）
     g.dir = dir;
     g.rootDir = dir;
     ExpandAncestors(dir);
@@ -3806,6 +3814,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
 static bool LoadZipFile(const std::wstring& path) {
     ClearPages();
     ResetSources();
+    NormalizeSortOnOpen();      // 新打开一个包：排序回到文件名（升序 / 降序）
     g.extras.clear();
     g.dir = DirNameOf(path);
     g.arcLabel = FileNameOf(path);
