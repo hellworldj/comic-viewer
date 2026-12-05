@@ -1028,6 +1028,7 @@ static void SlideTick();
 static void SetSlideshow(bool on);
 static void RefreshCurrent();
 static void ExpandAncestors(const std::wstring& dir);
+static void CollapseToBranch(const std::wstring& dir);
 static void FeedIfNearEnd();
 
 // ---------------------------------------------------------------- WIC
@@ -3848,6 +3849,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     }
     g.dir = dir;
     g.rootDir = dir;
+    CollapseToBranch(dir);      // 切文件夹时把上一支收起，树里只留当前这一支
     ExpandAncestors(dir);
     g.arcLabel.clear();
     CollectExtras(dir, g.extras);
@@ -3919,6 +3921,7 @@ static bool LoadZipFile(const std::wstring& path) {
     g.extras.clear();
     g.dir = DirNameOf(path);
     g.arcLabel = FileNameOf(path);
+    CollapseToBranch(g.dir);    // 进压缩包也算换文件夹，上一支同样收起
     ExpandAncestors(g.dir);
     int arc = AddZip(path);
     LogL(L"LoadZipFile [" + path + L"] AddZip=" + std::to_wstring(arc));
@@ -4090,6 +4093,7 @@ static bool LoadExtArchive(const std::wstring& path) {
     }
     g.dir = DirNameOf(path);
     g.arcLabel = FileNameOf(path);
+    CollapseToBranch(g.dir);    // 进压缩包也算换文件夹，上一支同样收起
     ExpandAncestors(g.dir);
     PushSource(2, out, FileNameOf(path), path, -1);
     ListImagesRecursive(out, L"", g.pages);
@@ -4304,6 +4308,37 @@ static void ExpandAncestors(const std::wstring& dir) {
         if (up == p) break;
         p = up;
     }
+}
+
+// 左侧文件树只保留「当前这一支」：切到别的文件夹时把上一个文件夹收起，
+// 免得一路点下去整棵树越摊越长、滚都滚不到当前这本。
+// 快速访问 / 此电脑 / 盘符根这些入口节点保留用户原本的展开状态，不参与收起。
+static void CollapseToBranch(const std::wstring& dir) {
+    if (dir.empty()) return;
+    std::set<std::wstring> keep;
+    std::wstring removed;
+    std::wstring p = dir;
+    for (int guard = 0; guard < 40; guard++) {
+        keep.insert(p);
+        size_t k = p.find_last_of(L'\\');
+        if (k == std::wstring::npos || k == 0) break;
+        std::wstring up = p.substr(0, k);
+        if (up.size() == 2 && up[1] == L':') up += L'\\';
+        if (up.size() <= 2) { keep.insert(up); break; }
+        if (up == p) break;
+        p = up;
+    }
+    for (std::set<std::wstring>::iterator it = g.expanded.begin(); it != g.expanded.end(); ) {
+        const std::wstring& key = *it;
+        bool entry = (key == L"::quick" || key == L"::computer" ||
+                      (key.size() == 3 && key[1] == L':' && key[2] == L'\\'));
+        if (entry || keep.count(key)) { ++it; continue; }
+        removed += FileNameOf(key);
+        removed += L" ";
+        it = g.expanded.erase(it);
+    }
+    if (!removed.empty())
+        LogL(L"[tree] 收起上一支：" + removed + L"| 保留 " + std::to_wstring(g.expanded.size()) + L" 个");
 }
 
 static void WalkTree(const std::wstring& dir, int depth) {
