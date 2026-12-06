@@ -894,6 +894,12 @@ struct App {
 
 static App g;
 
+// 左树「定位文件夹」小面板：Ctrl+F 打开，边打边在当前目录的子树里找
+static bool g_findOn = false;
+static std::wstring g_findText;
+static std::vector<std::wstring> g_findHits;
+static int g_findCur = -1;
+
 static inline unsigned BlendPx(unsigned a, unsigned b, int t) {   // t: 0..255
     int ar = (int)((a >> 16) & 0xFF), ag = (int)((a >> 8) & 0xFF), ab = (int)(a & 0xFF);
     int br = (int)((b >> 16) & 0xFF), bg = (int)((b >> 8) & 0xFF), bb = (int)(b & 0xFF);
@@ -1028,6 +1034,7 @@ static void SlideTick();
 static void SetSlideshow(bool on);
 static void RefreshCurrent();
 static void ExpandAncestors(const std::wstring& dir);
+static void ToggleViewMode();
 static void CollapseToBranch(const std::wstring& dir);
 static void FeedIfNearEnd();
 
@@ -4644,6 +4651,193 @@ static void UpdateStatusText() {
     }
 }
 
+// ---------------- 左树「定位文件夹」 ----------------
+// 为什么是扫目录而不是只看树上的行：树里只画已经展开的那几支，而要找的文件夹
+// 往往就藏在这一层没展开的子目录里。所以直接按名字在「当前目录的子树」里扫
+// （最多 4 层、最多 3000 个候选），找到后 Enter 一开，树自然定位过去。
+static std::wstring LowerOf(std::wstring s) {
+    for (size_t i = 0; i < s.size(); i++) s[i] = towlower(s[i]);
+    return s;
+}
+
+static void FindScanDirs(const std::wstring& root, const std::wstring& qLow, int depth,
+                         std::vector<std::wstring>& out) {
+    if ((int)out.size() >= 3000 || depth > 4) return;
+    std::wstring pat = root;
+    if (!pat.empty() && pat.back() != L'\\') pat += L'\\';
+    pat += L"*";
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == 0 ||
+            (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+        if (SkipHiddenEntry(fd)) continue;
+        std::wstring full = root;
+        if (!full.empty() && full.back() != L'\\') full += L'\\';
+        full += fd.cFileName;
+        if (LowerOf(fd.cFileName).find(qLow) != std::wstring::npos) out.push_back(full);
+        FindScanDirs(full, qLow, depth + 1, out);
+    } while (FindNextFileW(h, &fd) && (int)out.size() < 3000);
+    FindClose(h);
+}
+
+static int FindPanelHeaderH() { return g.rowH + 6; }
+
+static int FindPanelRows() {
+    int n = (int)g_findHits.size();
+    if (n > 8) n = 8;
+    if (n == 0 && !g_findText.empty()) n = 1;   // 一条「没找到」的提示行
+    return n;
+}
+
+static void FindPanelBox(int w, int h, RECT* box) {
+    int pad = 8, hd = FindPanelHeaderH(), rows = FindPanelRows();
+    int want = g.uiPx * 30;                 // 树栏窄的时候面板往右探出去一点，像下拉框
+    int wide = (w - pad > want) ? (w - pad) : want;
+    box->left = pad;
+    box->right = pad + wide;
+    box->top = pad;
+    box->bottom = pad + hd + rows * g.rowH + 6;
+    if (box->bottom > h) box->bottom = h;
+}
+
+static int FindDepthOf(const std::wstring& path) {
+    int d = 0;
+    for (size_t i = 0; i < path.size(); i++) if (path[i] == L'\\') d++;
+    return d;
+}
+
+static void TreeFindRefresh() {
+    g_findHits.clear();
+    g_findCur = -1;
+    if (!g_findText.empty() && !g.dir.empty()) {
+        std::wstring q = LowerOf(g_findText);
+        FindScanDirs(g.dir, q, 0, g_findHits);
+        if (g_findHits.size() > 1) {
+            // 浅的先出来（更贴近现在看的这一层），同层里名字以它开头的排前面，再按名字
+            std::stable_sort(g_findHits.begin(), g_findHits.end(),
+                [&q](const std::wstring& a, const std::wstring& b) {
+                    int da = FindDepthOf(a), db = FindDepthOf(b);
+                    if (da != db) return da < db;
+                    std::wstring na = LowerOf(FileNameOf(a)), nb = LowerOf(FileNameOf(b));
+                    bool pa = na.compare(0, q.size(), q) == 0;
+                    bool pb = nb.compare(0, q.size(), q) == 0;
+                    if (pa != pb) return pa;
+                    return na < nb;
+                });
+        }
+    }
+    if (!g_findHits.empty()) g_findCur = 0;
+    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+static void TreeFindPanel() {
+    if (!g.viewMode) ToggleViewMode();   // 单栏没有树，先切三栏再定位
+    g_findOn = true;
+    g_findText.clear();
+    g_findHits.clear();
+    g_findCur = -1;
+    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+static void TreeFindOpen(int idx) {
+    if (idx < 0 || idx >= (int)g_findHits.size()) return;
+    std::wstring target = g_findHits[idx];
+    g_findOn = false;
+    g_findText.clear();
+    g_findHits.clear();
+    g_findCur = -1;
+    LoadDir(target, nullptr);
+    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+}
+
+// 面板命中：>=0 命中某一行，-2 落在面板空白里，-1 不在面板上
+static int FindPanelRowAt(int x, int y) {
+    if (!g_findOn || !g.viewMode) return -1;
+    RECT box;
+    FindPanelBox(g.treeW, PageAreaH(), &box);
+    if (x < box.left || x >= box.right || y < box.top || y >= box.bottom) return -1;
+    int top = box.top + FindPanelHeaderH();
+    int idx = (y - top) / g.rowH;
+    if (idx < 0 || idx >= FindPanelRows() || g_findHits.empty()) return -2;
+    return idx;
+}
+
+static void PaintFindPanel(HDC dc, int w, int h) {
+    if (!g_findOn) return;
+    RECT box;
+    FindPanelBox(w, h, &box);
+    RECT sh = { box.left + 3, box.top + 3, box.right + 3, box.bottom + 3 };
+    HBRUSH hsb = CreateSolidBrush(RGB(0xD5, 0xD5, 0xD5));
+    FillRect(dc, &sh, hsb);
+    DeleteObject(hsb);
+    HBRUSH hb = CreateSolidBrush(RGB(0xFF, 0xFF, 0xFF));
+    FillRect(dc, &box, hb);
+    DeleteObject(hb);
+
+    int hd = FindPanelHeaderH();
+    RECT hr = { box.left + 1, box.top + 1, box.right - 1, box.top + hd };
+    HBRUSH hhb = CreateSolidBrush(RGB(0xEA, 0xF2, 0xFC));
+    FillRect(dc, &hr, hhb);
+    DeleteObject(hhb);
+
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(0x8F, 0xB6, 0xE0));
+    HGDIOBJ op = SelectObject(dc, pen);
+    HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, box.left, box.top, box.right, box.bottom);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(pen);
+
+    int pad = 6;
+    int maxW0 = (box.right - box.left) - 2 * pad;
+    std::wstring hint = L"Enter / Esc";
+    int hintW = TxtW(dc, g.fontSmall, hint);
+    if (maxW0 < hintW + g.smallPx * 8) hintW = 0;   // 面板窄就不摆提示，正文优先
+    std::wstring t = g_findText.empty() ? std::wstring(L"输入文件夹名字…") : (L"定位：" + g_findText + L"|");
+    t = Ellipsize(dc, g.fontSmall, t, maxW0 - hintW - (hintW ? 8 : 0));
+    DrawTxt(dc, g.fontSmall, g_findText.empty() ? RGB(0x9A, 0x9A, 0x9A) : RGB(0x1A, 0x4F, 0x8F),
+            box.left + pad, box.top + (hd - g.smallPx) / 2, t);
+    if (hintW)
+        DrawTxt(dc, g.fontSmall, RGB(0x8C, 0x8C, 0x8C), box.right - pad - hintW,
+                box.top + (hd - g.smallPx) / 2, hint);
+
+    int rows = FindPanelRows();
+    if (rows <= 0) return;
+    if (g_findHits.empty()) {
+        DrawTxt(dc, g.fontSmall, RGB(0x99, 0x99, 0x99), box.left + pad,
+                box.top + hd + (g.rowH - g.smallPx) / 2, L"当前目录下没有名字包含它的文件夹");
+        return;
+    }
+    for (int i = 0; i < rows; i++) {
+        int y = box.top + hd + i * g.rowH;
+        if (i == g_findCur) {
+            RECT r = { box.left + 1, y, box.right - 1, y + g.rowH };
+            HBRUSH sb = CreateSolidBrush(RGB(0xE3, 0xEF, 0xFA));
+            FillRect(dc, &r, sb);
+            DeleteObject(sb);
+        }
+        std::wstring name = FileNameOf(g_findHits[i]);
+        std::wstring rel = g_findHits[i];
+        if (!g.dir.empty() && rel.size() > g.dir.size() &&
+            _wcsnicmp(rel.c_str(), g.dir.c_str(), g.dir.size()) == 0)
+            rel = rel.substr(g.dir.size());
+        while (!rel.empty() && (rel[0] == L'\\' || rel[0] == L'/')) rel.erase(0, 1);
+        int maxW = (box.right - box.left) - 2 * pad;
+        std::wstring nm = Ellipsize(dc, g.fontSmall, name, maxW);
+        DrawTxt(dc, g.fontSmall, RGB(0x22, 0x22, 0x22), box.left + pad,
+                y + (g.rowH - g.smallPx) / 2, nm);
+        int used = TxtW(dc, g.fontSmall, nm) + 10;
+        if (_wcsicmp(rel.c_str(), name.c_str()) != 0 && used + 30 < maxW) {
+            std::wstring sub = Ellipsize(dc, g.fontSmall, rel, maxW - used);
+            DrawTxt(dc, g.fontSmall, RGB(0x92, 0x92, 0x92), box.left + pad + used,
+                    y + (g.rowH - g.smallPx) / 2, sub);
+        }
+    }
+}
+
 static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
     RECT bg = { x0, y0, x0 + w, y0 + h };
     HBRUSH hb = CreateSolidBrush(RGB(0xFA, 0xFA, 0xFA));
@@ -4733,6 +4927,8 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
     LineTo(dc, x0 + w - 1, y0 + h);
     SelectObject(dc, op);
     DeleteObject(pen);
+
+    PaintFindPanel(dc, w, h);       // 定位面板盖在树上面
 }
 
 static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
@@ -5321,7 +5517,8 @@ enum {
     IDM_THFIT0, IDM_THFIT1, IDM_THFIT2, IDM_THFIT3,
     IDM_MULTI_ALL, IDM_MULTI_NONE, IDM_MULTI_INV,
     IDM_BATCH_L90, IDM_BATCH_R90, IDM_BATCH_FLIPV, IDM_BATCH_FLIPH, IDM_BATCH_JOIN,
-    IDM_BATCH_EXT, IDM_BATCH_PREFIX, IDM_BATCH_SUFFIX, IDM_NEXTBOOK, IDM_STARTMEM, IDM_SETSTART
+    IDM_BATCH_EXT, IDM_BATCH_PREFIX, IDM_BATCH_SUFFIX, IDM_NEXTBOOK, IDM_STARTMEM, IDM_SETSTART,
+    IDM_FIND
 };
 
 // 按作者整理的命名/分隔规则设置框（自绘小窗口，无资源依赖）
@@ -5798,6 +5995,7 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subR, L"旋转");
 
     AppendMenuW(m, MF_STRING, IDM_REFRESH, L"刷新（重扫当前目录 / 压缩包）");
+    AppendMenuW(m, MF_STRING, IDM_FIND, L"定位文件夹…（在左树里按名字找，Ctrl+F）");
     AppendMenuW(m, MF_STRING, IDM_ORGANIZE, L"按作者整理…（「作者 漫画名」→ 作者\\原名）");
     AppendMenuW(m, MF_STRING, IDM_ORGSET, L"归类模式设置…（分隔符 / 组内命名）");
     AppendMenuW(m, MF_STRING | (g.continueNext ? MF_CHECKED : 0), IDM_CONT, L"漫画模式：读完自动接下一个文件夹");
@@ -7197,6 +7395,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (g.viewMode && y < PageAreaH()) {
             if (x < g.treeW) {
+                if (g_findOn) {
+                    int hit = FindPanelRowAt(x, y);
+                    if (hit >= 0) { TreeFindOpen(hit); return 0; }
+                    if (hit == -2) return 0;      // 面板空白处不误点树
+                    g_findOn = false;             // 点面板外面就收起来
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
                 int row = (y + g.treeScroll) / g.rowH;
                 if (row >= 0 && row < (int)g.nodes.size()) {
                     TreeNode n = g.nodes[row];
@@ -7408,7 +7614,52 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_CHAR: {
+        if (g_findOn && wp >= 32 && wp != 127) {
+            g_findText += (wchar_t)wp;
+            TreeFindRefresh();
+            return 0;
+        }
+        break;
+    }
+    case WM_IME_CHAR: {
+        if (g_findOn && wp >= 32) {
+            g_findText += (wchar_t)wp;
+            TreeFindRefresh();
+            return 0;
+        }
+        break;
+    }
     case WM_KEYDOWN: {
+        if (g_findOn) {
+            // 面板开着的时候键盘归它用，别让方向键跑去翻图
+            if (wp == VK_ESCAPE) { g_findOn = false; InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+            if (wp == 'F' && (GetKeyState(VK_CONTROL) & 0x8000)) {
+                g_findOn = false; InvalidateRect(hwnd, nullptr, FALSE); return 0;
+            }
+            if (wp == VK_RETURN) { TreeFindOpen(g_findCur); return 0; }
+            if (wp == VK_UP && !g_findHits.empty()) {
+                int n = (int)g_findHits.size();
+                if (n > 8) n = 8;
+                g_findCur = (g_findCur <= 0) ? n - 1 : g_findCur - 1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_DOWN && !g_findHits.empty()) {
+                int n = (int)g_findHits.size();
+                if (n > 8) n = 8;
+                g_findCur = (g_findCur < 0 || g_findCur >= n - 1) ? 0 : g_findCur + 1;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_BACK) {
+                if (!g_findText.empty()) g_findText.resize(g_findText.size() - 1);
+                TreeFindRefresh();
+                return 0;
+            }
+            return 0;
+        }
+        if (wp == 'F' && (GetKeyState(VK_CONTROL) & 0x8000) && g.viewMode) { TreeFindPanel(); return 0; }
         int pos = g.scroll;
         int line = g.uiPx * 4;
         switch (wp) {
@@ -7707,6 +7958,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+        case IDM_FIND: TreeFindPanel(); return 0;
         case IDM_HIDDEN: {
             g.showHidden = !g.showHidden;
             BuildTree();            // 目录树跟着变
