@@ -837,6 +837,7 @@ struct App {
     bool continueNext;             // 漫画模式：读完这本书自动接下一个文件夹（/压缩包）
     bool showHidden;               // 连隐藏文件、隐藏文件夹一起列出来
     bool rememberLast;             // 启动时沿用上次的目录和窗口大小；关掉则每次都用默认目录 + 右侧 1/5 窗口
+    bool singleInst;               // 单开：重复启动/双击文件都进已有那个窗口，不再开新窗口
     std::wstring startDir;         // 「默认目录」；空 = 用系统文档目录
     int thumbFit;                  // 缩略图显示方式：0 适应窗口 1 保持原图比例 2 保持窗口宽度 3 保持最佳宽高比
     bool appending;                // 正在追加，防重入
@@ -885,7 +886,7 @@ struct App {
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
             stHint(L"滚轮连续看图 · 双击切三栏 · 右键出菜单 · 拖图片/压缩包进来直接打开"),
-            curSrc(0), continueNext(false), showHidden(false), rememberLast(false), appending(false), zoomPct(100), posPage(0),
+            curSrc(0), continueNext(false), showHidden(false), rememberLast(false), singleInst(false), appending(false), zoomPct(100), posPage(0),
             pendingRestore(true) {
         ZeroMemory(&rect1, sizeof(rect1));
         ZeroMemory(&rect3, sizeof(rect3));
@@ -5341,6 +5342,7 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", r.bottom - r.top); WritePrivateProfileStringW(L"win", L"cy", b, f.c_str());
     WritePrivateProfileStringW(L"app", L"dir", g.dir.c_str(), f.c_str());
     swprintf(b, 64, L"%d", g.rememberLast ? 1 : 0); WritePrivateProfileStringW(L"app", L"remember", b, f.c_str());
+    swprintf(b, 64, L"%d", g.singleInst ? 1 : 0); WritePrivateProfileStringW(L"app", L"single", b, f.c_str());
     WritePrivateProfileStringW(L"app", L"startdir", g.startDir.c_str(), f.c_str());
     WritePrivateProfileStringW(L"app", L"root", g.rootDir.c_str(), f.c_str());
     swprintf(b, 64, L"%d", g.fontLevel); WritePrivateProfileStringW(L"app", L"font", b, f.c_str());
@@ -5434,6 +5436,7 @@ static void LoadConfig() {
     g.continueNext = IniInt(L"app", L"comic", 0) != 0;   // 漫画模式默认关：读完这本就停
     g.showHidden = IniInt(L"app", L"hidden", 0) != 0;    // 隐藏文件默认不列
     g.rememberLast = IniInt(L"app", L"remember", 0) != 0; // 默认不记：每次启动回到默认目录 + 右侧 1/5 竖栏
+    g.singleInst = IniInt(L"app", L"single", 0) != 0;     // 默认多开：和以前一样，每启动一次多一个窗口
     ZeroMemory(buf, sizeof(buf));
     GetPrivateProfileStringW(L"app", L"startdir", L"", buf, 1024, f.c_str());
     g.startDir = buf;                                     // 空 = 用系统文档目录
@@ -5518,7 +5521,7 @@ enum {
     IDM_MULTI_ALL, IDM_MULTI_NONE, IDM_MULTI_INV,
     IDM_BATCH_L90, IDM_BATCH_R90, IDM_BATCH_FLIPV, IDM_BATCH_FLIPH, IDM_BATCH_JOIN,
     IDM_BATCH_EXT, IDM_BATCH_PREFIX, IDM_BATCH_SUFFIX, IDM_NEXTBOOK, IDM_STARTMEM, IDM_SETSTART,
-    IDM_FIND
+    IDM_FIND, IDM_SINGLE
 };
 
 // 按作者整理的命名/分隔规则设置框（自绘小窗口，无资源依赖）
@@ -6002,6 +6005,8 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_STRING, IDM_NEXTBOOK, L"直接打开下一本（同目录下一项）");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g.rememberLast ? MF_CHECKED : 0), IDM_STARTMEM, L"启动：沿用上次的目录和窗口大小");
+    AppendMenuW(m, MF_STRING | (g.singleInst ? MF_CHECKED : 0), IDM_SINGLE,
+                L"只开一个窗口（再打开跳到已有窗口，勾掉=允许开多个）");
     {
         std::wstring def = g.startDir.empty() ? KnownDir(FOLDERID_Documents) : g.startDir;
         std::wstring lab = L"设置默认启动目录…（现在：" + (def.empty() ? std::wstring(L"文档") : def) + L"）";
@@ -7227,6 +7232,29 @@ static void OpenFileDlg() {
 }
 
 // ---------------------------------------------------------------- 窗口过程
+// ---------------- 单开 / 多开 ----------------
+// 多开是默认行为（每启动一次多一个窗口，按 36px 纵向错开）。单开时第二个实例不建窗口，
+// 把要看的路径用 WM_COPYDATA 递给已有窗口，再把它提到前面来。
+static HWND FindOtherInstance() {
+    DWORD me = GetCurrentProcessId();
+    HWND w = nullptr;
+    while ((w = FindWindowExW(nullptr, w, L"ComicViewerCpp", nullptr)) != nullptr) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w, &pid);
+        if (pid && pid != me) return w;
+    }
+    return nullptr;
+}
+
+static void SendPathToOther(HWND other, const std::wstring& path) {
+    COPYDATASTRUCT cd;
+    cd.dwData = 1;                                  // 1 = 「请打开这个路径」
+    cd.cbData = (DWORD)((path.size() + 1) * sizeof(wchar_t));
+    cd.lpData = (void*)path.c_str();
+    AllowSetForegroundWindow(ASFW_ANY);             // 不然 SetForegroundWindow 会被系统静默拒绝
+    SendMessageW(other, WM_COPYDATA, 0, (LPARAM)&cd);
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE:
@@ -7770,6 +7798,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
+    case WM_COPYDATA: {
+        COPYDATASTRUCT* cd = (COPYDATASTRUCT*)lp;
+        if (cd && cd->dwData == 1 && cd->lpData && cd->cbData >= sizeof(wchar_t)) {
+            std::wstring path((const wchar_t*)cd->lpData);
+            LogL(L"[ipc] 已有窗口接手：" + path);
+            if (!path.empty()) OpenPath(path);
+            SetForegroundWindow(hwnd);
+            return TRUE;
+        }
+        return FALSE;
+    }
     case WM_APP + 1:
         InvalidateRect(hwnd, nullptr, FALSE);
         SyncVisible();
@@ -7948,6 +7987,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_CONT: g.continueNext = !g.continueNext; return 0;
     case IDM_NEXTBOOK: OpenNextBook(); return 0;
     case IDM_STARTMEM: g.rememberLast = !g.rememberLast; SaveConfig(); return 0;
+    case IDM_SINGLE: g.singleInst = !g.singleInst; SaveConfig(); return 0;
     case IDM_SETSTART: {
         std::wstring def = g.startDir.empty() ? KnownDir(FOLDERID_Documents) : g.startDir;
         std::wstring picked;
@@ -8096,6 +8136,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     wc.hIconSm = (HICON)LoadImageW(hInst, MAKEINTRESOURCEW(1), IMAGE_ICON,
                                    GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     RegisterClassExW(&wc);
+
+    // 单开：已经有窗口就把路径递过去、自己退出，别再多开一个
+    if (g.singleInst) {
+        HWND other = FindOtherInstance();
+        if (other) {
+            int argc0 = 0;
+            LPWSTR* argv0 = CommandLineToArgvW(GetCommandLineW(), &argc0);
+            if (argv0) {
+                if (argc0 > 1) SendPathToOther(other, std::wstring(argv0[1]));
+                LocalFree(argv0);
+            }
+            if (IsIconic(other)) ShowWindow(other, SW_RESTORE);
+            AllowSetForegroundWindow(ASFW_ANY);
+            SetForegroundWindow(other);
+            return 0;
+        }
+    }
 
     int cy = IniInt(L"win", L"cy", 0);
     // 默认停靠主屏工作区右侧：x 一律贴右沿，y 不再读配置，按「已经开了几个同类窗口」纵向错开，

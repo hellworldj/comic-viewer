@@ -7,6 +7,20 @@
 - 内置解压：[`third_party/`](third_party/)（miniz 2.2.0，只管 zip/cbz）
 - 成品：[`dist/连续看图C++.exe`](dist/连续看图C++.exe)（2.1 MB，静态 CRT，含内置 WebP 解码器）
 
+## 2026-12-08 新增（单开 / 多开）
+
+| 功能 | 说明 |
+| --- | --- |
+| **单开 / 多开可切换** | 右键菜单「只开一个窗口（再打开跳到已有窗口，勾掉=允许开多个）」，写进 `[app] single`（0=多开，默认；1=单开）。默认保持原来的多开行为：每启动一次就多一个窗口，按 36px 纵向错开 |
+| **单开时第二个实例不建窗口** | 启动时先 `FindWindowEx` 找同类窗口（`ComicViewerCpp`，且 pid 不是自己）。找到就把命令行带的路径用 `WM_COPYDATA`（`dwData=1`）递给已有窗口，再 `AllowSetForegroundWindow` + `SetForegroundWindow` 提上来，自己 `return 0` 退出。已有窗口最小化了会先 `SW_RESTORE` |
+| **已有窗口收路径** | `WndProc` 新增 `case WM_COPYDATA`：`dwData==1` 且 `cbData>=sizeof(wchar_t)` 时把 `lpData` 当宽字符串、直接 `OpenPath()`，返回 TRUE。拖文件、双击打开、命令行带路径三种入口都走这条通路 |
+| **不带路径启动也一样** | 单开下第二次双击 exe（没带路径）只会把已有窗口提到前台，不再多开一个空白窗口 |
+
+实测（临时目录 + 手写 PNG，`config_cpp.ini` 里 `single=1`）：
+
+- 单开：第一实例窗口数 1 → 带 `B1` 路径启动第二实例后窗口数仍是 1、第二进程 `returncode=0` 已退出、原窗口画面差异 704253 像素（确实切到了 B1）。
+- 多开（`single=0`）：连开两次窗口数 2，第二个进程仍在跑。
+
 ## 2026-12-02 新增（旋转方向修正 + 缩略图多选 + 批量操作）
 
 | 功能 | 说明 |
