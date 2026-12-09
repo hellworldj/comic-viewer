@@ -1,4 +1,4 @@
-// 连续看图工具 · C++ 原生版 v2（Win7 SP1 / 10 / 11 x64）
+// 连续看图工具 · C++ 原生版 v3.7.0（Win7 SP1 / 10 / 11 x64）
 // Win32 + WIC 解码 + GDI 双缓冲 + 内置 zip/cbz 解压（miniz）
 // 默认单栏浏览图；双击切三栏（目录树 / 缩略图 / 浏览图）
 #define _WIN32_WINNT 0x0601
@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <cwctype>
 #include <fstream>
+#include "version.h"          // 版本号唯一来源（窗口标题 / 关于框 / log / exe 属性共用）
 #include "third_party/miniz.h"
 #include <webp/decode.h>
 #include <webp/demux.h>
@@ -4559,6 +4560,7 @@ static void BuildTree() {
     if (g.treeScroll > m) g.treeScroll = m;
     g.treeCWdirty = true;              // 行集合变了，内容宽得重算
     LogL(L"BuildTree nodes=" + std::to_wstring(g.nodes.size()) + L" ms=" + std::to_wstring(GetTickCount() - tBuild));
+    LogL(std::wstring(L"[ver] v") + APP_VER_WSTR + L" " + APP_VER_DATE_WSTR + L" " + APP_VER_NOTE_WSTR);
 }
 
 static void ToggleNode(int idx) {
@@ -5680,7 +5682,7 @@ enum {
     IDM_MULTI_ALL, IDM_MULTI_NONE, IDM_MULTI_INV,
     IDM_BATCH_L90, IDM_BATCH_R90, IDM_BATCH_FLIPV, IDM_BATCH_FLIPH, IDM_BATCH_JOIN,
     IDM_BATCH_EXT, IDM_BATCH_PREFIX, IDM_BATCH_SUFFIX, IDM_NEXTBOOK, IDM_STARTMEM, IDM_SETSTART,
-    IDM_FIND, IDM_SINGLE
+    IDM_FIND, IDM_SINGLE, IDM_ABOUT
 };
 
 // 按作者整理的命名/分隔规则设置框（自绘小窗口，无资源依赖）
@@ -6229,6 +6231,11 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subF, L"字号");
 
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    {
+        wchar_t ab[64];
+        swprintf(ab, 64, L"关于 · v%s（%s）", APP_VER_STR, APP_VER_DATE);
+        AppendMenuW(m, MF_STRING, IDM_ABOUT, ab);
+    }
     AppendMenuW(m, MF_STRING, IDM_EXIT, L"退出");
     TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
     DestroyMenu(m);
@@ -8223,6 +8230,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case IDM_NEXTBOOK: OpenNextBook(); return 0;
     case IDM_STARTMEM: g.rememberLast = !g.rememberLast; SaveConfig(); return 0;
     case IDM_SINGLE: g.singleInst = !g.singleInst; SaveConfig(); return 0;
+
+    case IDM_ABOUT: {
+        std::wstring exe = Join(ExeDir(), L"连续看图C++.exe");
+        wchar_t b[1200];
+        swprintf(b, 1200,
+            L"连续看图工具 · C++ 版  v%ls\n"
+            L"版本日期：%ls\n"
+            L"本版改动：%ls\n"
+            L"编译时间：%hs %hs\n\n"
+            L"程序位置：\n%ls\n\n"
+            L"版本号只写在 version.h 一个文件里，\n"
+            L"每次发版改那里 + 重新编译，标题栏、本框、README、exe 属性一起变。",
+            APP_VER_WSTR, APP_VER_DATE_WSTR, APP_VER_NOTE_WSTR, __DATE__, __TIME__, exe.c_str());
+        MessageBoxW(hwnd, b, L"关于 连续看图工具", MB_ICONINFORMATION);
+        return 0;
+    }
     case IDM_SETSTART: {
         std::wstring def = g.startDir.empty() ? KnownDir(FOLDERID_Documents) : g.startDir;
         std::wstring picked;
@@ -8426,7 +8449,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (x < wa.left) x = wa.left;
     int y = wa.top + k * STAGGER;
     if (y + cy > wa.bottom) y = wa.top;
-    g.hwnd = CreateWindowExW(0, L"ComicViewerCpp", L"连续看图工具 · C++ 版 v3",
+    g.hwnd = CreateWindowExW(0, L"ComicViewerCpp", L"连续看图工具 · C++ 版 v" APP_VER_WSTR,
                              WS_OVERLAPPEDWINDOW | WS_VSCROLL,
                              x, y, winW, cy, nullptr, nullptr, hInst, nullptr);
     if (!g.hwnd) return 1;
