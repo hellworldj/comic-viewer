@@ -6,6 +6,7 @@
 - 源码：[`main.cpp`](main.cpp)（Win32 + WIC 解码 + GDI 双缓冲 + miniz，约 4600 行）
 - 内置解压：[`third_party/`](third_party/)（miniz 2.2.0，只管 zip/cbz）
 - 成品：[`dist/连续看图C++.exe`](dist/连续看图C++.exe)（2.1 MB，静态 CRT，含内置 WebP 解码器）
+- 部署：`build.bat` 编完自动同步到 **`C:\tool\tabexplorer\viewers\picture\`**（TabExplorer 的看图分支，日常双击用的就是这份，exe + README 一起覆盖）
 
 ## 版本号（v3.7.0，2026-12-09）
 

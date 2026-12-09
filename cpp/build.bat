@@ -29,6 +29,23 @@ echo [3/4] 编译并链接主程序（含 libwebp 静态库）
 if errorlevel 1 goto fail
 
 echo [4/4] 完成：dist\连续看图C++.exe
+
+rem 部署：把 exe + README 同步到 deploy.txt 里写的目录（该文件不入库，只在本机）
+set DEPLOY=
+if exist "deploy.txt" set /p DEPLOY=<deploy.txt
+if "%DEPLOY%"=="" goto nodeploy
+if not exist "%DEPLOY%" goto nodeploy
+copy /y "dist\连续看图C++.exe" "%DEPLOY%\连续看图C++.exe" >nul
+if errorlevel 1 goto deployfail
+copy /y "README.md" "%DEPLOY%\README.md" >nul
+echo [deploy] 已同步到 %DEPLOY%
+goto done
+:nodeploy
+echo [deploy] 没有 deploy.txt 或目录不存在，只留 dist，未同步
+goto done
+:deployfail
+echo [deploy] 同步失败：目标 exe 可能正在运行，先关掉再编
+:done
 exit /b 0
 
 :fail
