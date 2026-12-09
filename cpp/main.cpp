@@ -810,6 +810,11 @@ struct App {
     std::vector<TreeNode> nodes;
     std::set<std::wstring> expanded;
     int treeScroll, thumbScroll;
+    int treeScrollX;               // 左树横向滚动偏移（文件名太长时用）
+    int treeContentW;              // 左树内容总宽（所有行名里最靠右的右沿）
+    bool treeCWdirty;              // treeContentW 缓存失效（建树 / 换字体时置脏）
+    int dragTreeSb, dragTreeSbDy;   // 正在拖左树竖滚动条（鼠标相对滑块顶部的偏移）
+    int dragTreeHSb, dragTreeHSbDx; // 正在拖左树横滚动条（鼠标相对滑块左端的偏移）
 
     HFONT fontUI, fontSmall;
     int uiPx, smallPx, dpi, rowH;
@@ -882,7 +887,8 @@ struct App {
             viewMode(0), pane3Pct(0), hasRect1(false), hasRect3(false),
             treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
             dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbSb(0), dragThumbSbDy(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), multiAnchor(-1),
-            treeScroll(0), thumbScroll(0),
+            treeScroll(0), thumbScroll(0), treeScrollX(0), treeContentW(0), treeCWdirty(true),
+            dragTreeSb(0), dragTreeSbDy(0), dragTreeHSb(0), dragTreeHSbDx(0),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
             stHint(L"滚轮连续看图 · 双击切三栏 · 右键出菜单 · 拖图片/压缩包进来直接打开"),
@@ -1801,8 +1807,10 @@ static int MaxScroll() {
     return m > 0 ? m : 0;
 }
 
+static int TreeViewH();   // 定义在后面；滚到底时按「扣掉横向条之后」的可视高度算，最后一行别被横条盖住
+
 static int MaxTreeScroll() {
-    int m = (int)g.nodes.size() * g.rowH - PageAreaH();
+    int m = (int)g.nodes.size() * g.rowH - TreeViewH();
     return m > 0 ? m : 0;
 }
 
@@ -4549,6 +4557,7 @@ static void BuildTree() {
 
     int m = MaxTreeScroll();
     if (g.treeScroll > m) g.treeScroll = m;
+    g.treeCWdirty = true;              // 行集合变了，内容宽得重算
     LogL(L"BuildTree nodes=" + std::to_wstring(g.nodes.size()) + L" ms=" + std::to_wstring(GetTickCount() - tBuild));
 }
 
@@ -4839,15 +4848,112 @@ static void PaintFindPanel(HDC dc, int w, int h) {
     }
 }
 
+// ---------------- 左树的两条滚动条 ----------------
+static int TreeSbPx() { return MulDiv(12, g.dpi, 96); }   // 滚动条厚度，和缩略图那条一致
+
+// 内容总宽 = 每行「缩进 + 展开箭头 + 16px 图标 + 文字」的右沿最大值。结果缓存，建树时置脏
+static int TreeContentW() {
+    if (!g.treeCWdirty) return g.treeContentW;
+    int maxW = 0;
+    HDC dc = GetDC(nullptr);
+    HGDIOBJ of = SelectObject(dc, g.fontSmall);
+    for (size_t i = 0; i < g.nodes.size(); i++) {
+        TreeNode& n = g.nodes[i];
+        int pad = 8 + n.depth * (g.uiPx / 2 + 6);
+        int w = pad + 13 + 16 + 4 + TxtW(dc, g.fontSmall, n.name) + 10;
+        if (w > maxW) maxW = w;
+    }
+    SelectObject(dc, of);
+    ReleaseDC(nullptr, dc);
+    g.treeContentW = maxW;
+    g.treeCWdirty = false;
+    return maxW;
+}
+
+// 竖条占宽度、横条占高度，两者会互相挤：来回算两遍，结果稳定
+static void TreeSbState(bool& v, bool& hh) {
+    v = hh = false;
+    if (!g.viewMode) return;
+    int totalH = (int)g.nodes.size() * g.rowH;
+    int totalW = TreeContentW();
+    for (int it = 0; it < 2; it++) {
+        int viewW = g.treeW - (v ? TreeSbPx() : 0);
+        int viewH = PageAreaH() - (hh ? TreeSbPx() : 0);
+        hh = totalW > viewW;
+        v = totalH > viewH;
+    }
+}
+
+static int TreeViewW() { bool v, hh; TreeSbState(v, hh); return g.treeW - (v ? TreeSbPx() : 0); }
+static int TreeViewH() { bool v, hh; TreeSbState(v, hh); return PageAreaH() - (hh ? TreeSbPx() : 0); }
+static int MaxTreeScrollX() { int m = TreeContentW() - TreeViewW(); return m > 0 ? m : 0; }
+static void ClampTreeScrollX() {
+    int m = MaxTreeScrollX();
+    if (g.treeScrollX > m) g.treeScrollX = m;
+    if (g.treeScrollX < 0) g.treeScrollX = 0;
+}
+
+static bool TreeVSbVisible() { bool v, hh; TreeSbState(v, hh); return v; }
+static int TreeVSbX() { return g.treeW - TreeSbPx(); }
+static void TreeVSbMetrics(int& trackH, int& thumbY, int& thumbH) {
+    trackH = TreeViewH();
+    if (trackH < 1) trackH = 1;
+    int total = (int)g.nodes.size() * g.rowH;
+    if (total < 1) total = 1;
+    thumbH = (int)((long long)trackH * trackH / total);
+    if (thumbH < MulDiv(28, g.dpi, 96)) thumbH = MulDiv(28, g.dpi, 96);
+    if (thumbH > trackH) thumbH = trackH;
+    int m = MaxTreeScroll();
+    thumbY = 0;
+    if (m > 0) thumbY = (int)((long long)(trackH - thumbH) * g.treeScroll / m);
+}
+static bool TreeVSbHit(int x, int y) {
+    if (!TreeVSbVisible()) return false;
+    if (x < TreeVSbX() || x >= TreeVSbX() + TreeSbPx()) return false;
+    return y >= 0 && y < TreeViewH();
+}
+
+static bool TreeHSbVisible() { bool v, hh; TreeSbState(v, hh); return hh; }
+static int TreeHSbY() { return PageAreaH() - TreeSbPx(); }
+static void TreeHSbMetrics(int& trackW, int& thumbX, int& thumbW) {
+    trackW = TreeViewW();
+    if (trackW < 1) trackW = 1;
+    int total = TreeContentW();
+    if (total < 1) total = 1;
+    thumbW = (int)((long long)trackW * trackW / total);
+    if (thumbW < MulDiv(28, g.dpi, 96)) thumbW = MulDiv(28, g.dpi, 96);
+    if (thumbW > trackW) thumbW = trackW;
+    int m = MaxTreeScrollX();
+    thumbX = 0;
+    if (m > 0) thumbX = (int)((long long)(trackW - thumbW) * g.treeScrollX / m);
+}
+static bool TreeHSbHit(int x, int y) {
+    if (!TreeHSbVisible()) return false;
+    if (y < TreeHSbY() || y >= TreeHSbY() + TreeSbPx()) return false;
+    return x >= 0 && x < TreeViewW();
+}
+
 static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
+    ClampTreeScrollX();
+    bool vOn = false, hOn = false;
+    TreeSbState(vOn, hOn);                 // 内容超宽 / 超高才挂那一条
+    const int sbPx = TreeSbPx();
+    int vw = w - (vOn ? sbPx : 0);
+    int vh = h - (hOn ? sbPx : 0);
+    if (vw < 1) vw = 1;
+    if (vh < 1) vh = 1;
+
     RECT bg = { x0, y0, x0 + w, y0 + h };
     HBRUSH hb = CreateSolidBrush(RGB(0xFA, 0xFA, 0xFA));
     FillRect(dc, &bg, hb);
     DeleteObject(hb);
 
+    int savedDC = SaveDC(dc);
+    IntersectClipRect(dc, x0, y0, x0 + vw, y0 + vh);   // 行只画在不含滚动条的那块
+
     int rowH = g.rowH;
     int firstRow = g.treeScroll / rowH;
-    int lastRow = (g.treeScroll + h) / rowH + 1;
+    int lastRow = (g.treeScroll + vh) / rowH + 1;
     if (lastRow > (int)g.nodes.size()) lastRow = (int)g.nodes.size();
 
     for (int i = firstRow; i < lastRow; i++) {
@@ -4858,12 +4964,12 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
                _wcsicmp(DirNameOf(n.path).c_str(), g.dir.c_str()) == 0)
             : (!g.dir.empty() && _wcsicmp(n.path.c_str(), g.dir.c_str()) == 0);
         if (sel) {
-            RECT r = { x0, y, x0 + w, y + rowH };
+            RECT r = { x0, y, x0 + vw, y + rowH };
             HBRUSH hb2 = CreateSolidBrush(RGB(0xE3, 0xEF, 0xFA));
             FillRect(dc, &r, hb2);
             DeleteObject(hb2);
         }
-        int pad = 8 + n.depth * (g.uiPx / 2 + 6);
+        int pad = 8 + n.depth * (g.uiPx / 2 + 6) - g.treeScrollX;
         if (n.hasSub) {
             int ax = x0 + pad, ay = y + rowH / 2 - 4;
             POINT tri[3];
@@ -4914,12 +5020,65 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
             FrameRect(dc, &ir, (HBRUSH)GetStockObject(GRAY_BRUSH));
         }
         int tx = ix + ipx + 4;
-        int tw = w - (tx - x0) - 10;
-        std::wstring t = Ellipsize(dc, g.fontSmall, n.name, tw);
+        // 有横条时按内容宽画满（超出的部分被裁掉，靠横条推过去看），没横条还按可视宽省略
+        std::wstring t = hOn ? n.name
+            : Ellipsize(dc, g.fontSmall, n.name, vw - (tx - x0) - 10);
         COLORREF tc = sel ? RGB(0x0B, 0x47, 0x8C)
                      : n.isFile ? RGB(0x0F, 0x62, 0xB6)
                      : n.isGroup ? RGB(0x00, 0x00, 0x00) : RGB(0x33, 0x33, 0x33);
         DrawTxt(dc, g.fontSmall, tc, tx, y + (rowH - g.smallPx) / 2, t);
+    }
+
+    RestoreDC(dc, savedDC);
+
+    // 竖向滚动条（树太高）
+    if (vOn) {
+        int trackH, thumbY, thumbH;
+        TreeVSbMetrics(trackH, thumbY, thumbH);
+        int bx = x0 + vw, bw = sbPx;
+        RECT tr = { bx, y0, bx + bw, y0 + trackH };
+        HBRUSH tb = CreateSolidBrush(RGB(0xF0, 0xF0, 0xF0));
+        FillRect(dc, &tr, tb);
+        DeleteObject(tb);
+        RECT th = { bx + 2, y0 + thumbY, bx + bw - 2, y0 + thumbY + thumbH };
+        HBRUSH thb = CreateSolidBrush(RGB(0xBF, 0xBF, 0xBF));
+        FillRect(dc, &th, thb);
+        DeleteObject(thb);
+        int aw = bw / 2 - 1;
+        int ax = bx + (bw - aw) / 2;
+        POINT up[3] = { { ax, y0 + 4 }, { ax + aw, y0 + 4 }, { ax + aw / 2, y0 + 1 } };
+        POINT dn[3] = { { ax, y0 + trackH - 5 }, { ax + aw, y0 + trackH - 5 }, { ax + aw / 2, y0 + trackH - 1 } };
+        HBRUSH ab = CreateSolidBrush(RGB(0x88, 0x88, 0x88));
+        HGDIOBJ ob = SelectObject(dc, ab);
+        Polygon(dc, up, 3);
+        Polygon(dc, dn, 3);
+        SelectObject(dc, ob);
+        DeleteObject(ab);
+    }
+
+    // 横向滚动条（文件名太长）
+    if (hOn) {
+        int trackW, thumbX, thumbW;
+        TreeHSbMetrics(trackW, thumbX, thumbW);
+        int by = y0 + vh, bh = sbPx;
+        RECT tr = { x0, by, x0 + trackW, by + bh };
+        HBRUSH tb = CreateSolidBrush(RGB(0xF0, 0xF0, 0xF0));
+        FillRect(dc, &tr, tb);
+        DeleteObject(tb);
+        RECT th = { x0 + thumbX, by + 2, x0 + thumbX + thumbW, by + bh - 2 };
+        HBRUSH thb = CreateSolidBrush(RGB(0xBF, 0xBF, 0xBF));
+        FillRect(dc, &th, thb);
+        DeleteObject(thb);
+        int ah = bh / 2 - 1;
+        int ay = by + (bh - ah) / 2;
+        POINT lf[3] = { { x0 + 4, ay }, { x0 + 4, ay + ah }, { x0 + 1, ay + ah / 2 } };
+        POINT rt[3] = { { x0 + trackW - 5, ay }, { x0 + trackW - 5, ay + ah }, { x0 + trackW - 1, ay + ah / 2 } };
+        HBRUSH ab = CreateSolidBrush(RGB(0x88, 0x88, 0x88));
+        HGDIOBJ ob = SelectObject(dc, ab);
+        Polygon(dc, lf, 3);
+        Polygon(dc, rt, 3);
+        SelectObject(dc, ob);
+        DeleteObject(ab);
     }
 
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xDD, 0xDD, 0xDD));
@@ -7383,6 +7542,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int dy = -(delta / WHEEL_DELTA) * step * 2;
         if (g.viewMode && pt.y < PageAreaH()) {
             if (pt.x < g.treeW) {
+                if ((GetKeyState(VK_SHIFT) & 0x8000) && TreeHSbVisible()) {
+                    // Shift + 滚轮：横向推左树（文件名长的时候不用去够下面那条）
+                    int mx = MaxTreeScrollX();
+                    g.treeScrollX += (delta > 0 ? -1 : 1) * (g.uiPx * 4);
+                    if (g.treeScrollX < 0) g.treeScrollX = 0;
+                    if (g.treeScrollX > mx) g.treeScrollX = mx;
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
                 int m = MaxTreeScroll();
                 g.treeScroll += dy;
                 if (g.treeScroll < 0) g.treeScroll = 0;
@@ -7428,6 +7596,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (hit >= 0) { TreeFindOpen(hit); return 0; }
                     if (hit == -2) return 0;      // 面板空白处不误点树
                     g_findOn = false;             // 点面板外面就收起来
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                // 左树的两条滚动条：按住任意位置先跳到那儿，再拖着走
+                if (TreeVSbHit(x, y)) {
+                    int trackH, thumbY, thumbH;
+                    TreeVSbMetrics(trackH, thumbY, thumbH);
+                    g.dragTreeSb = 1;
+                    g.dragTreeSbDy = (y >= thumbY && y < thumbY + thumbH) ? (y - thumbY) : (thumbH / 2);
+                    int span = trackH - thumbH;
+                    int want = span > 0 ? (int)((long long)(y - g.dragTreeSbDy) * MaxTreeScroll() / span) : 0;
+                    if (want < 0) want = 0;
+                    if (want > MaxTreeScroll()) want = MaxTreeScroll();
+                    g.treeScroll = want;
+                    SetCapture(hwnd);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    return 0;
+                }
+                if (TreeHSbHit(x, y)) {
+                    int trackW, thumbX, thumbW;
+                    TreeHSbMetrics(trackW, thumbX, thumbW);
+                    g.dragTreeHSb = 1;
+                    g.dragTreeHSbDx = (x >= thumbX && x < thumbX + thumbW) ? (x - thumbX) : (thumbW / 2);
+                    int span = trackW - thumbW;
+                    int want = span > 0 ? (int)((long long)(x - g.dragTreeHSbDx) * MaxTreeScrollX() / span) : 0;
+                    if (want < 0) want = 0;
+                    if (want > MaxTreeScrollX()) want = MaxTreeScrollX();
+                    g.treeScrollX = want;
+                    SetCapture(hwnd);
                     InvalidateRect(hwnd, nullptr, FALSE);
                     return 0;
                 }
@@ -7535,6 +7732,32 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g.magX = GET_X_LPARAM(lp);
         g.magY = GET_Y_LPARAM(lp);
         if (g.dragSplit) { ApplySplitDrag(GET_X_LPARAM(lp)); return 0; }
+        if (g.dragTreeSb) {
+            int trackH, thumbY, thumbH;
+            TreeVSbMetrics(trackH, thumbY, thumbH);
+            int span = trackH - thumbH;
+            int want = span > 0 ? (int)((long long)(GET_Y_LPARAM(lp) - g.dragTreeSbDy) * MaxTreeScroll() / span) : 0;
+            if (want < 0) want = 0;
+            if (want > MaxTreeScroll()) want = MaxTreeScroll();
+            if (want != g.treeScroll) {
+                g.treeScroll = want;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        if (g.dragTreeHSb) {
+            int trackW, thumbX, thumbW;
+            TreeHSbMetrics(trackW, thumbX, thumbW);
+            int span = trackW - thumbW;
+            int want = span > 0 ? (int)((long long)(GET_X_LPARAM(lp) - g.dragTreeHSbDx) * MaxTreeScrollX() / span) : 0;
+            if (want < 0) want = 0;
+            if (want > MaxTreeScrollX()) want = MaxTreeScrollX();
+            if (want != g.treeScrollX) {
+                g.treeScrollX = want;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (g.dragThumbSb) {
             int top, trackH, thumbY, thumbH;
             ThumbSbMetrics(top, trackH, thumbY, thumbH);
@@ -7580,6 +7803,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_LBUTTONUP: {
         if (g.dragSplit) { EndSplitDrag(); return 0; }
+        if (g.dragTreeSb) {
+            g.dragTreeSb = 0;
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        if (g.dragTreeHSb) {
+            g.dragTreeHSb = 0;
+            ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         if (g.dragThumbSb) {
             g.dragThumbSb = 0;
             ReleaseCapture();
