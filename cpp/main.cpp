@@ -6577,9 +6577,15 @@ static void ShowPageMenu(HWND hwnd, int sx, int sy) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | MF_DISABLED, 0, title);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    // 看图最常用的两个显示方式放到一级菜单最前面，不用再进「更多菜单…」翻
+    // 看图最常用的显示方式整组放到一级菜单最前面，不用再进「更多菜单…」翻
     AppendMenuW(m, MF_STRING | (g.mode == 0 ? MF_CHECKED : 0), IDM_FIT, L"适应窗口（整张等比塞进屏幕）");
+    AppendMenuW(m, MF_STRING | (g.mode == 1 ? MF_CHECKED : 0), IDM_FIXW, L"固定图片宽度（宽度铺满，高的往下滚）");
+    AppendMenuW(m, MF_STRING | (g.mode == 3 ? MF_CHECKED : 0), IDM_UNIW, L"统一宽度（全本同宽，大图缩到最窄那张）");
     AppendMenuW(m, MF_STRING | (g.mode == 2 ? MF_CHECKED : 0), IDM_ACTUAL, L"原始大小 1:1（按像素看）");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_ZOOM_IN, L"放大（Ctrl+滚轮也行）");
+    AppendMenuW(m, MF_STRING, IDM_ZOOM_OUT, L"缩小");
+    AppendMenuW(m, MF_STRING, IDM_ZOOM_RESET, L"恢复 100%");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     std::wstring s;
     // 这一组只改「当前这一页的显示方向」，不到磁盘
