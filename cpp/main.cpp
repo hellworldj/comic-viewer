@@ -814,6 +814,7 @@ struct App {
     int selIndex;                  // 手动选中的页（右键/点击缩略图），旋转作用在它上面
     int probeNext, probeTotal;     // 尺寸探测进度：probeNext < probeTotal 表示后台还在探
     int probeTick;                 // 探测计时器跑了几轮（每几轮才重排一次版面）
+    bool layoutDirty;              // 视野外的页探回尺寸了：等计时器合并一次重排，别让下面的页一直扁着
     std::vector<unsigned char> multi;   // 缩略图多选标记（长度跟 pages 一致，1 = 选中）
     int multiAnchor;               // Shift 连选的起点
 
@@ -898,7 +899,7 @@ struct App {
             orgSep(7), orgKeep(1), pageGap(8),
             viewMode(0), pane3Pct(0), hasRect1(false), hasRect3(false),
             treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
-            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbSb(0), dragThumbSbDy(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), multiAnchor(-1),
+            dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbSb(0), dragThumbSbDy(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), layoutDirty(false), multiAnchor(-1),
             treeScroll(0), thumbScroll(0), treeScrollX(0), treeContentW(0), treeCWdirty(true),
             dragTreeSb(0), dragTreeSbDy(0), dragTreeHSb(0), dragTreeHSbDx(0),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
@@ -1746,6 +1747,9 @@ static void LayoutPages() {
         if (uniform > availW) uniform = availW;    // 最窄那张都比视口宽，就只能铺满视口
     }
     int y = gp;                       // 顶部同样留 gp，0 时第一张紧贴窗口上沿
+    // 还没探出尺寸的页拿「最近一张已知页」的宽高比占位：整本漫画通常同比例，
+    // 用固定的 4:3 占位会让后面的页看着被压扁（探回来之前就先按同书比例撑着）
+    int prevEw = 0, prevEh = 0;
     for (size_t i = 0; i < g.pages.size(); i++) {
         Page& p = g.pages[i];
         int ew = p.effW();
@@ -1754,7 +1758,12 @@ static void LayoutPages() {
         // 那样这一页会变成一条贯穿整屏的细线，还把它后面的页挤开。按视口宽 4:3 占位。
         if (ew <= 0 || eh <= 0 || (ew < 32 && eh > 8 * ew)) {
             ew = availW;
-            eh = (int)((long long)availW * 3 / 4);
+            eh = (prevEw > 0 && prevEh > 0) ? (int)((long long)availW * prevEh / prevEw)
+                                            : (int)((long long)availW * 3 / 4);
+            if (eh < 16) eh = 16;
+        } else {
+            prevEw = ew;
+            prevEh = eh;
         }
         // 已经解码出整页位图时，以真实像素的宽高比为准：EXIF 头与解码结果对不上时
         // 再按 natW/natH 算就会把图拉宽或压扁。
@@ -3375,7 +3384,8 @@ static void ClearPages() {
     g.totalImgs = 0;
     g.probeNext = -1;
     g.probeTotal = 0;
-    if (g.hwnd) KillTimer(g.hwnd, 13);
+    g.layoutDirty = false;
+    if (g.hwnd) { KillTimer(g.hwnd, 13); KillTimer(g.hwnd, 11); }
     {
         std::unique_lock<std::mutex> lk(g.m);
         g.gen++;
@@ -3761,7 +3771,7 @@ static void ProbeTick() {
     {
         std::unique_lock<std::mutex> lk(g.m);
         while (i < g.probeTotal && i < n && enq < 6) {
-            if (g.q.size() >= 30) break;        // 后台队列积压就先别继续投
+            if (g.q.size() >= 200) break;       // 后台队列积压得离谱才停（探尺寸排在正图之后、缩略图之前，不会被挤掉）
             Page& p = g.pages[i];
             if (p.natW > 0 || p.natH > 0) { i++; continue; }
             if (p.probePend) { i++; continue; }
@@ -7881,6 +7891,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ProbeTick();
             return 0;
         }
+        if (wp == 11) {         // 屏幕外的页陆续探回尺寸：合并到这里重排一次，别让下面的页一直按占位比例扁着
+            KillTimer(hwnd, 11);
+            if (g.layoutDirty) {
+                g.layoutDirty = false;
+                int keep = g.scroll;
+                LayoutPages();
+                int mx = MaxScroll();
+                g.scroll = keep > mx ? mx : keep;
+                if (g.scroll < 0) g.scroll = 0;
+                UpdateScrollBar();
+                SyncVisible();
+                SyncThumbs();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         break;
 
     case WM_ERASEBKGND:
@@ -8469,6 +8495,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SyncVisible();
             SyncThumbs();
             InvalidateRect(hwnd, nullptr, FALSE);
+        } else {
+            // 屏幕外的页探回尺寸：不能不管，否则它到用户滚到那儿之前一直是占位比例（看着被压扁）。
+            // 但每探回一张就全量重排太费，攒起来 120ms 排一次。
+            g.layoutDirty = true;
+            SetTimer(hwnd, 11, 120, nullptr);
         }
         if (++szcSaveN >= 32 || g.probeNext < 0) { szcSaveN = 0; SizeCacheSave(); }
         return 0;
