@@ -9,19 +9,19 @@
 #define VIEWER_VERSION_H
 
 #define APP_VER_MAJOR 3
-#define APP_VER_MINOR 7
-#define APP_VER_PATCH 0
+#define APP_VER_MINOR 9
+#define APP_VER_PATCH 7
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.7.0"
-#define APP_VER_WSTR L"3.7.0"
+#define APP_VER_STR  "3.9.7"
+#define APP_VER_WSTR L"3.9.7"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
-#define APP_VER_DATE "2026-12-09"
-#define APP_VER_DATE_WSTR L"2026-12-09"
+#define APP_VER_DATE "2026-12-11"
+#define APP_VER_DATE_WSTR L"2026-12-11"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE "左树加横竖滚动条"
-#define APP_VER_NOTE_WSTR L"左树加横竖滚动条"
+#define APP_VER_NOTE "按标记状态只排文件夹格子，图片不再按标记重排"
+#define APP_VER_NOTE_WSTR L"按标记状态只排文件夹格子，图片不再按标记重排"
 
 #endif // VIEWER_VERSION_H

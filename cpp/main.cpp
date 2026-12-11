@@ -408,6 +408,15 @@ struct Dib {
         o.hbm = nullptr; o.bits = nullptr; o.w = o.h = 0;
         return *this;
     }
+    // const 版本：不能窃取，只能共享句柄（Dib 没有析构函数，不会重复释放）
+    // 主要用于 std::vector / std::deque 内部的搬移（比如按状态重排页面）
+    Dib(const Dib& o) : hbm(o.hbm), bits(o.bits), w(o.w), h(o.h) {}
+    Dib& operator=(const Dib& o) {
+        if (this == &o) return *this;
+        Free();
+        hbm = o.hbm; bits = o.bits; w = o.w; h = o.h;
+        return *this;
+    }
     void TakeFrom(Dib& o) {
         if (this == &o) return;
         Free();
@@ -835,6 +844,8 @@ struct App {
     unsigned char* backBits = nullptr;   // DIB section 像素缓冲，抓帧直接读，绕开 GetPixel
 
     std::wstring stFile, stInfo, stPage, stZoom;
+    std::wstring stMark;                 // 来自 TabExplorerC 的标记文字（图标 + 名称）
+    COLORREF stMarkCol = 0;              // 标记颜色
     std::wstring stHint;
 
     std::vector<ZipArc*> zips;     // 所有打开过的 zip/cbz（连读时要多个并存）
@@ -883,7 +894,7 @@ struct App {
     int magX = -1, magY = -1;              // 最近一次鼠标在正图区的客户区坐标（放大镜用它，避免 DPI 缩放换算错位）
 
     App() : hwnd(nullptr), totalH(0), scroll(0), clientW(0), clientH(0), statusH(26),
-            fontLevel(2), batch(10), autoExif(false), mode(0), fixedW(1400),
+            fontLevel(2), batch(10), autoExif(true), mode(0), fixedW(1400),
             orgSep(7), orgKeep(1), pageGap(8),
             viewMode(0), pane3Pct(0), hasRect1(false), hasRect3(false),
             treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
@@ -1045,6 +1056,7 @@ static void ExpandAncestors(const std::wstring& dir);
 static void ToggleViewMode();
 static void CollapseToBranch(const std::wstring& dir);
 static void FeedIfNearEnd();
+static void SortExtrasByMark();
 
 // ---------------------------------------------------------------- WIC
 // 阅读视角旋转用的变换（rot: 1=左转90 2=180 3=右转90）
@@ -1249,6 +1261,7 @@ static bool WicOpenFile(const std::wstring& path, int frame, Com<IWICBitmapDecod
     if (FAILED(fr->GetSize(&cw, &ch))) return false;
     w = (int)cw; h = (int)ch;
     orient = ReadOrientation(fr);
+    if (orient != 1) LogL(L"WicOpenFile orient=" + std::to_wstring(orient) + L" " + path);
     return true;
 }
 
@@ -2619,6 +2632,7 @@ static bool PageLess(const std::wstring& a, const std::wstring& b) {
 static bool NameLessMode(const std::wstring& a, unsigned long long at,
                          const std::wstring& b, unsigned long long bt) {
     int mode = g.sortMode;
+    if (mode == 4) mode = 0;      // 「按标记状态」只给文件夹格子分组用，图片 / 压缩包一律按名字升序
     if (mode == 0 || mode == 1) {
         bool fa = IsFinalName(a), fb = IsFinalName(b);
         if (fa != fb) return !fa;                 // 「最终话」这类永远压到最后
@@ -2905,6 +2919,10 @@ static void CollectExtras(const std::wstring& dir, std::vector<GridExtra>& out) 
     for (size_t i = 0; i < arcs.size(); i++) out.push_back(arcs[i]);
 }
 
+// 「按标记状态」：只把最前面那一串文件夹格子按 TabExplorer 的 [status] 段归组，
+// 同组保持原来的名字序，没标记的排最后；图片页不动（图片永远按文件名走）
+static void SortExtrasByMark();
+
 static void MakePage(const std::wstring& dir, const std::wstring& file, const std::wstring& rel, Page& p) {    p.name = rel.empty() ? file : (rel + L"/" + file);
     p.fsPath = Join(dir, file.c_str());
     std::wstring e = LowerExt(file);
@@ -3047,6 +3065,7 @@ static int FeedMore(int want) {
         g.pages.push_back(p);
         added++;
     }
+    // 按标记状态排序交给定时器统一收口（这里只做数据，不在这里排，避免目录还没就位）
     return added;
 }
 
@@ -3870,6 +3889,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
     ExpandAncestors(dir);
     g.arcLabel.clear();
     CollectExtras(dir, g.extras);
+    SortExtrasByMark();         // 选中「按标记状态」时，文件夹格子按 TabExplorer 的标记归组
     PushSource(0, dir, FileNameOf(dir), dir, -1);
     FeedReset();
     g.feedCurDir = dir;
@@ -4624,11 +4644,244 @@ static std::wstring Ellipsize(HDC dc, HFONT f, std::wstring s, int maxW) {
     return s + L"…";
 }
 
+// ------------------------------------------------- TabExplorerC 标记联动（只读）
+// TabExplorerC 把文件夹 / 文件的标记存在它自己 exe 旁边的 TabExplorerC.ini 里：
+//   [status]  0=已完成  1=特殊  ……（可自定义，id 任意，图标和颜色按段内顺序取模 8）
+//   [marks]   小写路径 = 颜色下标,状态id
+// 这里按同一套规则读出来，在当前图片的状态栏和缩略图格子上显示同一个图标 + 名称 + 颜色。
+struct TabMarkRow { int color; int status; };
+struct TabStatusRow { int id; std::wstring name; };
+
+static const COLORREF kTabStatusPal[8] = {
+    RGB(25, 135, 60), RGB(206, 120, 20), RGB(105, 120, 150), RGB(30, 95, 190),
+    RGB(140, 60, 180), RGB(20, 140, 145), RGB(186, 60, 90), RGB(120, 110, 60)
+};
+static const COLORREF kTabMarkPal[7] = {
+    RGB(200, 45, 45), RGB(225, 120, 20), RGB(180, 145, 0), RGB(25, 135, 60),
+    RGB(30, 90, 200), RGB(140, 60, 180), RGB(110, 110, 110)
+};
+static const wchar_t* kTabPrefix[8] = { L"✔", L"★", L"○", L"●", L"◆", L"■", L"▲", L"✦" };
+
+static std::vector<TabStatusRow> g_tabSt;
+static std::map<std::wstring, TabMarkRow> g_tabMk;
+static std::wstring g_tabIni;
+static ULONGLONG g_tabStamp = 0;
+static DWORD g_tabCheckAt = 0;
+
+// 找 TabExplorerC 的 ini：先看环境变量，再按常见部署位置挨个探，找到就记住
+static std::wstring FindTabIni() {
+    if (!g_tabIni.empty()) {
+        if (GetFileAttributesW(g_tabIni.c_str()) != INVALID_FILE_ATTRIBUTES) return g_tabIni;
+        g_tabIni.clear();
+    }
+    std::vector<std::wstring> c;
+    wchar_t env[600] = { 0 };
+    DWORD n = GetEnvironmentVariableW(L"TABEXPLORER_INI", env, 600);
+    if (n > 0 && n < 600) c.push_back(env);
+    c.push_back(L"C:\\tool\\tabexplorer\\TabExplorerC.ini");
+    std::wstring e = ExeDir();
+    c.push_back(Join(e, L"TabExplorerC.ini"));
+    c.push_back(Join(e, L"..\\TabExplorerC.ini"));
+    c.push_back(Join(e, L"..\\..\\TabExplorerC.ini"));
+    for (size_t i = 0; i < c.size(); i++) {
+        if (GetFileAttributesW(c[i].c_str()) != INVALID_FILE_ATTRIBUTES) { g_tabIni = c[i]; return g_tabIni; }
+    }
+    return L"";
+}
+
+// 读 [status] / [marks]。ini 一改就重读；没有改动时最多 1.5 秒探一次文件时间，
+// 免得每帧几百个缩略图挨个去 stat 一次。
+static void TabMarksLoad(bool force) {
+    std::wstring f = FindTabIni();
+    if (f.empty()) return;
+    DWORD now = GetTickCount();
+    if (!force && g_tabStamp != 0 && now - g_tabCheckAt < 1500) return;
+    g_tabCheckAt = now;
+    WIN32_FILE_ATTRIBUTE_DATA ad;
+    if (!GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &ad)) return;
+    ULONGLONG st = ((ULONGLONG)ad.ftLastWriteTime.dwHighDateTime << 32) | ad.ftLastWriteTime.dwLowDateTime;
+    if (!force && st == g_tabStamp) return;
+    g_tabStamp = st;
+    g_tabSt.clear();
+    g_tabMk.clear();
+    std::vector<wchar_t> buf(256 * 1024, 0);
+    DWORD n = GetPrivateProfileSectionW(L"status", buf.data(), (DWORD)buf.size(), f.c_str());
+    for (wchar_t* p = buf.data(); n && *p; p += wcslen(p) + 1) {
+        std::wstring line = p;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        int id = _wtoi(line.substr(0, eq).c_str());
+        std::wstring name = line.substr(eq + 1);
+        if (name.empty()) continue;
+        TabStatusRow r;
+        r.id = id;
+        r.name = name;
+        g_tabSt.push_back(r);
+    }
+    std::fill(buf.begin(), buf.end(), 0);
+    n = GetPrivateProfileSectionW(L"marks", buf.data(), (DWORD)buf.size(), f.c_str());
+    for (wchar_t* p = buf.data(); n && *p; p += wcslen(p) + 1) {
+        std::wstring line = p;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos) continue;
+        std::wstring k = line.substr(0, eq), v = line.substr(eq + 1);
+        for (auto& ch : k) ch = (wchar_t)towlower(ch);
+        int c = -1, s = -1;
+        if (swscanf_s(v.c_str(), L"%d,%d", &c, &s) == 2) { g_tabMk[k] = TabMarkRow{ c, s }; }
+    }
+}
+
+static const TabMarkRow* TabMarkAt(const std::wstring& path) {
+    if (path.empty()) return nullptr;
+    std::wstring k = path;
+    for (auto& c : k) c = (wchar_t)towlower(c);
+    while (k.size() > 3 && (k.back() == L'\\' || k.back() == L'/')) k.pop_back();
+    std::map<std::wstring, TabMarkRow>::iterator it = g_tabMk.find(k);
+    return it == g_tabMk.end() ? nullptr : &it->second;
+}
+
+// 当前这一页对应的标记：先看图片文件自己，再逐级往上看它所在的文件夹。
+// 命中了就给出「图标 + 名称」和颜色，没命中返回 false。
+static bool TabMarkForPage(const Page& p, std::wstring* textOut, COLORREF* colOut) {
+    TabMarksLoad(false);
+    if (g_tabMk.empty()) return false;
+    std::vector<std::wstring> probe;
+    if (!p.fsPath.empty()) probe.push_back(p.fsPath);
+    std::wstring d = g.dir;
+    int guard = 0;
+    while (!d.empty() && guard++ < 24) {
+        probe.push_back(d);
+        size_t cut = d.find_last_of(L"\\/");
+        if (cut == std::wstring::npos || cut < 2) break;
+        std::wstring up = d.substr(0, cut);
+        if (up.size() == 2 && up[1] == L':') { probe.push_back(up); break; }
+        d = up;
+    }
+    for (size_t i = 0; i < probe.size(); i++) {
+        const TabMarkRow* m = TabMarkAt(probe[i]);
+        if (!m) continue;
+        if (m->status >= 0) {
+            int idx = -1;
+            for (size_t k = 0; k < g_tabSt.size(); k++)
+                if (g_tabSt[k].id == m->status) { idx = (int)k; break; }
+            if (idx >= 0) {
+                *textOut = std::wstring(kTabPrefix[idx % 8]) + L" " + g_tabSt[idx].name;
+                *colOut = kTabStatusPal[idx % 8];
+                return true;
+            }
+        }
+        if (m->color >= 0 && m->color < 7) {   // 只标了颜色、没选状态：给一个色点
+            *textOut = L"● 已标记";
+            *colOut = kTabMarkPal[m->color];
+            return true;
+        }
+    }
+    return false;
+}
+
+// 只看这个路径自己（不做逐级向上的回溯）：左侧目录树的文件夹行用它
+static bool TabMarkOfPath(const std::wstring& path, std::wstring* textOut, COLORREF* colOut) {
+    if (path.empty()) return false;
+    TabMarksLoad(false);
+    const TabMarkRow* m = TabMarkAt(path);
+    if (!m) return false;
+    if (m->status >= 0) {
+        int idx = -1;
+        for (size_t k = 0; k < g_tabSt.size(); k++)
+            if (g_tabSt[k].id == m->status) { idx = (int)k; break; }
+        if (idx >= 0) {
+            *textOut = std::wstring(kTabPrefix[idx % 8]) + L" " + g_tabSt[idx].name;
+            *colOut = kTabStatusPal[idx % 8];
+            return true;
+        }
+    }
+    if (m->color >= 0 && m->color < 7) {
+        *textOut = L"● 已标记";
+        *colOut = kTabMarkPal[m->color];
+        return true;
+    }
+    return false;
+}
+
+// 某个文件夹 / 压缩包自己的标记状态序号（[status] 段里的位置）；没标返回 -1
+static int TabStatusOrderOfPath(const std::wstring& path) {
+    TabMarksLoad(false);
+    if (g_tabMk.empty() || path.empty()) return -1;
+    const TabMarkRow* m = TabMarkAt(path);
+    if (!m) return -1;
+    if (m->status >= 0) {
+        for (size_t k = 0; k < g_tabSt.size(); k++)
+            if (g_tabSt[k].id == m->status) return (int)k;
+    }
+    if (m->color >= 0 && m->color < 7) return 90 + m->color;
+    return -1;
+}
+
+// 「按标记状态」只排文件夹格子（缩略图网格最前面那一串），图片页完全不动
+static void SortExtrasByMark() {
+    if (g.sortMode != 4) return;
+    int nd = 0;
+    while (nd < (int)g.extras.size() && g.extras[(size_t)nd].isDir) nd++;
+    if (nd < 2) return;
+    TabMarksLoad(true);
+    std::vector<std::pair<int, int>> ord((size_t)nd);
+    for (int i = 0; i < nd; i++) {
+        int k = TabStatusOrderOfPath(g.extras[(size_t)i].path);
+        ord[(size_t)i] = std::make_pair(k < 0 ? 1000 : k, i);
+    }
+    std::stable_sort(ord.begin(), ord.end(),
+                     [](const std::pair<int, int>& a, const std::pair<int, int>& b) { return a.first < b.first; });
+    bool same = true;
+    for (int i = 0; i < nd && same; i++) if (ord[(size_t)i].second != i) same = false;
+    if (same) return;
+    std::vector<GridExtra> ne(g.extras.size());
+    for (int i = 0; i < nd; i++) ne[(size_t)i] = g.extras[(size_t)ord[(size_t)i].second];
+    for (size_t i = (size_t)nd; i < g.extras.size(); i++) ne[i] = g.extras[i];
+    g.extras.swap(ne);
+}
+
+
+// 两色按 t 混合，用来做标签的淡底
+static COLORREF MixCol(COLORREF a, COLORREF b, double t) {
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    int r = (int)(GetRValue(a) * (1 - t) + GetRValue(b) * t + 0.5);
+    int g2 = (int)(GetGValue(a) * (1 - t) + GetGValue(b) * t + 0.5);
+    int b2 = (int)(GetBValue(a) * (1 - t) + GetBValue(b) * t + 0.5);
+    return RGB(r, g2, b2);
+}
+
+// 在 (x,y) 处画一个「淡底 + 彩字」的小圆角标签，返回总宽度
+static int DrawTag(HDC dc, HFONT f, const std::wstring& s, COLORREF col, int x, int y, int h) {
+    if (s.empty()) return 0;
+    int tw = TxtW(dc, f, s);
+    RECT r = { x, y, x + tw + 14, y + h };
+    HBRUSH b = CreateSolidBrush(MixCol(col, RGB(0xF7, 0xF7, 0xF7), 0.86));
+    HGDIOBJ old = SelectObject(dc, b);
+    HPEN pen = CreatePen(PS_SOLID, 1, MixCol(col, RGB(0xF7, 0xF7, 0xF7), 0.55));
+    HGDIOBJ oldp = SelectObject(dc, pen);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, 7, 7);
+    SelectObject(dc, oldp);
+    SelectObject(dc, old);
+    DeleteObject(pen);
+    DeleteObject(b);
+    int ty = y + (h - g.smallPx) / 2;
+    DrawTxt(dc, f, col, x + 7, ty, s);
+    return tw + 14;
+}
+
 static void UpdateStatusText() {
     int idx = TopPageIndex();
     if (idx >= 0 && idx < (int)g.pages.size()) {
         Page& p = g.pages[idx];
         g.stFile = p.name;
+        g.stMark.clear();
+        g.stMarkCol = 0;
+        {
+            std::wstring mk;
+            COLORREF mkc = 0;
+            if (TabMarkForPage(p, &mk, &mkc)) { g.stMark = mk; g.stMarkCol = mkc; }
+        }
         wchar_t b[220];
         swprintf(b, 220, L"%dx%d   %ls   %ls", p.effW(), p.effH(), p.sizeText.c_str(), p.fmt.c_str());
         g.stInfo = b;
@@ -4653,6 +4906,8 @@ static void UpdateStatusText() {
         }
         g.stZoom = b;
     } else {
+        g.stMark.clear();
+        g.stMarkCol = 0;
         if (g.dir.empty()) g.stFile = L"未打开图片";
         else if (!g.extras.empty())
             g.stFile = L"这里没有图片，下面是 " + std::to_wstring(g.extras.size()) + L" 个文件夹 / 压缩包";
@@ -5021,14 +5276,42 @@ static void PaintTree(HDC dc, int x0, int y0, int w, int h) {
             DeleteObject(ib);
             FrameRect(dc, &ir, (HBRUSH)GetStockObject(GRAY_BRUSH));
         }
+        // 目录节点若有 TabExplorer 的标记，图标右上角盖一块状态色小角标
+        std::wstring mkT;
+        COLORREF mkC = 0;
+        bool hasMk = (!n.isGroup && !n.isFile && !n.path.empty()) && TabMarkOfPath(n.path, &mkT, &mkC);
+        if (hasMk) {
+            TabMarksLoad(false);
+            int cw = ipx / 2 + 1, chh = ipx / 2 + 1;
+            if (cw < 7) cw = 7;
+            if (chh < 7) chh = 7;
+            int bx2 = ix + ipx - cw + 1, by2 = iy - 1;
+            HBRUSH cb = CreateSolidBrush(mkC);
+            HGDIOBJ ocb = SelectObject(dc, cb);
+            HPEN cp = CreatePen(PS_SOLID, 1, RGB(0xFF, 0xFF, 0xFF));
+            HGDIOBJ ocp = SelectObject(dc, cp);
+            RoundRect(dc, bx2, by2, bx2 + cw, by2 + chh, 4, 4);
+            SelectObject(dc, ocp);
+            SelectObject(dc, ocb);
+            DeleteObject(cp);
+            DeleteObject(cb);
+        }
         int tx = ix + ipx + 4;
         // 有横条时按内容宽画满（超出的部分被裁掉，靠横条推过去看），没横条还按可视宽省略
+        int nameW = vw - (tx - x0) - 10;
+        if (hasMk) nameW -= (TxtW(dc, g.fontSmall, mkT) + 16);
+        if (nameW < 30) nameW = vw - (tx - x0) - 10;
         std::wstring t = hOn ? n.name
-            : Ellipsize(dc, g.fontSmall, n.name, vw - (tx - x0) - 10);
+            : Ellipsize(dc, g.fontSmall, n.name, nameW);
         COLORREF tc = sel ? RGB(0x0B, 0x47, 0x8C)
                      : n.isFile ? RGB(0x0F, 0x62, 0xB6)
                      : n.isGroup ? RGB(0x00, 0x00, 0x00) : RGB(0x33, 0x33, 0x33);
         DrawTxt(dc, g.fontSmall, tc, tx, y + (rowH - g.smallPx) / 2, t);
+        // 名字后面跟一块同色小牌，说清楚角标代表哪个状态
+        if (hasMk && !hOn && nameW < vw - (tx - x0) - 10) {
+            int cx3 = tx + TxtW(dc, g.fontSmall, t) + 4;
+            DrawTag(dc, g.fontSmall, mkT, mkC, cx3, y + (rowH - g.smallPx) / 2 - 4, g.smallPx + 6);
+        }
     }
 
     RestoreDC(dc, savedDC);
@@ -5172,6 +5455,28 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
             std::wstring cap = Ellipsize(dc, g.fontSmall, ex.name, cellW - 8);
             DrawTxt(dc, g.fontSmall, ex.isDir ? RGB(0x1A, 0x4F, 0x8F) : RGB(0x55, 0x55, 0x55),
                     cx + 4, cy + cellH - g.smallPx - 6, cap);
+            // 文件夹缩略图图标右上角：贴一块 TabExplorer 的状态小牌（已完成 / 完结 / 韩漫 …）
+            if (ex.isDir) {
+                std::wstring mt;
+                COLORREF mc = 0;
+                if (TabMarkOfPath(ex.path, &mt, &mc)) {
+                    int sz2 = imgH < 1 ? 1 : imgH;
+                    if (sz2 > imgW) sz2 = imgW;
+                    if (sz2 > imgH) sz2 = imgH;
+                    int ax2 = cx + (cellW - sz2) / 2, ay2 = cy + 6 + (imgH - sz2) / 2;
+                    std::wstring lbl = mt;
+                    int bw3 = TxtW(dc, g.fontSmall, lbl) + 14;
+                    if (bw3 > sz2 + 6) {                       // 图标太小：只留符号
+                        size_t sp3 = mt.find(L' ');
+                        if (sp3 != std::wstring::npos) lbl = mt.substr(0, sp3);
+                        bw3 = TxtW(dc, g.fontSmall, lbl) + 14;
+                    }
+                    int bx3 = ax2 + sz2 - bw3 + 5;
+                    int by3 = ay2 - 2;
+                    if (bx3 < cx + 2) bx3 = cx + 2;
+                    DrawTag(dc, g.fontSmall, lbl, mc, bx3, by3, g.smallPx + 6);
+                }
+            }
             continue;
         }
         int i = cellIdx - e;
@@ -5262,8 +5567,12 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
             FillRect(dc, &ir, gb);
             DeleteObject(gb);
         }
-        std::wstring cap = Ellipsize(dc, g.fontSmall, FileNameOf(p.name), cellW - 8);
-        DrawTxt(dc, g.fontSmall, RGB(0x55, 0x55, 0x55), cx + 4, cy + cellH - g.smallPx - 6, cap);
+        std::wstring capName = FileNameOf(p.name);
+        // 图片格子不再贴状态标记（只在文件夹格子上标）；状态栏和「按标记状态」排序照旧保留
+        std::wstring cap = Ellipsize(dc, g.fontSmall, capName, cellW - 8);
+        int capX = cx + 4;
+        int capY = cy + cellH - g.smallPx - 6;
+        DrawTxt(dc, g.fontSmall, RGB(0x55, 0x55, 0x55), capX, capY, cap);
     }
     RestoreDC(dc, savedDC);
 
@@ -5405,13 +5714,23 @@ static void PaintAll(HWND hwnd) {
     int rightLimit = g.clientW - 120;
     std::wstring f = Ellipsize(g.backDC, g.fontSmall, g.stFile, g.clientW / 3);
     DrawTxt(g.backDC, g.fontSmall, RGB(0x21, 0x21, 0x21), x, ty, f);
-    x += TxtW(g.backDC, g.fontSmall, f) + 16;
+    x += TxtW(g.backDC, g.fontSmall, f) + 10;
+    // TabExplorerC 里给这个文件夹标的「已完成 / 完结 / 下载中」之类，跟着图片一起显示
+    if (!g.stMark.empty() && x < rightLimit - 30) {
+        std::wstring mk = Ellipsize(g.backDC, g.fontSmall, g.stMark, g.clientW / 4);
+        int th = g.smallPx + 6;
+        int tw = DrawTag(g.backDC, g.fontSmall, mk, g.stMarkCol, x, ty - 4, th);
+        x += tw + 12;
+    }
     if (!g.stInfo.empty() && x < rightLimit) {
         std::wstring s = Ellipsize(g.backDC, g.fontSmall, g.stInfo, rightLimit - x - 16);
         DrawTxt(g.backDC, g.fontSmall, RGB(0x66, 0x66, 0x66), x, ty, s);
         x += TxtW(g.backDC, g.fontSmall, s) + 16;
     }
-    if (x < rightLimit) DrawTxt(g.backDC, g.fontSmall, RGB(0x66, 0x66, 0x66), x, ty, g.stPage);
+    if (x < rightLimit) {
+        std::wstring pg = Ellipsize(g.backDC, g.fontSmall, g.stPage, rightLimit - x);
+        DrawTxt(g.backDC, g.fontSmall, RGB(0x66, 0x66, 0x66), x, ty, pg);
+    }
 
     if (!g.stZoom.empty()) {
         int rw = TxtW(g.backDC, g.fontSmall, g.stZoom);
@@ -5567,7 +5886,9 @@ static void LoadConfig() {
     g.rootDir = buf;
     g.fontLevel = IniInt(L"app", L"font", 2);
     g.batch = IniInt(L"app", L"batch", 10);
-    g.autoExif = IniInt(L"app", L"exif", 0) != 0;
+    // 默认按 EXIF 摆正：手机拍的照片不这么做会躺倒，跟缩略图对不上；要还原可右键关掉
+    g.autoExif = IniInt(L"app", L"exif", 1) != 0;
+    LogL(std::wstring(L"boot autoExif=") + (g.autoExif ? L"1" : L"0") + L" ini=" + IniPath());
     g.mode = IniInt(L"app", L"mode", 0);
     g.fixedW = IniInt(L"app", L"width", 1400);
     g.viewMode = 0;   // 启动一律「浏览图」单栏，需要三栏双击/右键切换
@@ -5606,8 +5927,8 @@ static void LoadConfig() {
     g.orgSep = IniInt(L"app", L"orgsep", 7);      // 默认：空格 / 下划线 / 竖线 都识别
     g.orgKeep = IniInt(L"app", L"orgkeep", 1);    // 默认：组内保留原名「作者 漫画名」
     g.pageGap = IniInt(L"app", L"gap", 8);        // 页间距，0 = 图与图紧贴
-    g.sortMode = IniInt(L"app", L"sort", 0);      // 0 名字升 1 名字降 2 时间升 3 时间降
-    if (g.sortMode < 0 || g.sortMode > 3) g.sortMode = 0;
+    g.sortMode = IniInt(L"app", L"sort", 0);      // 0 名字升 1 名字降 2 时间升 3 时间降 4 按标记状态
+    if (g.sortMode < 0 || g.sortMode > 4) g.sortMode = 0;
     g.slideMs = IniInt(L"app", L"slide", 3000);
     if (g.slideMs < 500 || g.slideMs > 60000) g.slideMs = 3000;
     g.magnifyOn = IniInt(L"app", L"mag", 0) != 0;
@@ -5674,7 +5995,7 @@ enum {
     IDM_ROT_L, IDM_ROT_R, IDM_ROT_RESET, IDM_REFRESH, IDM_CONT, IDM_ZOOM_RESET,
     IDM_ROT_ALL0, IDM_FULLMENU, IDM_ORGANIZE, IDM_ORGSET,
     IDM_GAP0, IDM_GAP4, IDM_GAP8, IDM_GAP16, IDM_GAP24,
-    IDM_SORT_NAME_ASC, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC,
+    IDM_SORT_NAME_ASC, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC, IDM_SORT_MARK,
     IDM_UNIW, IDM_FULL, IDM_SLIDE, IDM_SLIDE2, IDM_SLIDE3, IDM_SLIDE5, IDM_SLIDE8,
     IDM_ACTUAL, IDM_MAGNI, IDM_RENAME0, IDM_RENAME1, IDM_CONV_JPG, IDM_CONV_PNG,
     IDM_MAGZ15, IDM_MAGZ20, IDM_MAGZ30, IDM_MAGZ40, IDM_MAGZ60, IDM_HIDDEN,
@@ -6292,6 +6613,8 @@ static void ShowPageMenu(HWND hwnd, int sx, int sy) {
     AppendMenuW(subS, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(subS, MF_STRING | (g.sortMode == 2 ? MF_CHECKED : 0), IDM_SORT_TIME_ASC, L"修改时间升序（旧→新）");
     AppendMenuW(subS, MF_STRING | (g.sortMode == 3 ? MF_CHECKED : 0), IDM_SORT_TIME_DESC, L"修改时间降序（新→旧）");
+    AppendMenuW(subS, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(subS, MF_STRING | (g.sortMode == 4 ? MF_CHECKED : 0), IDM_SORT_MARK, L"按标记状态（只排文件夹格子）");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subS, L"排序");
     s = L"更多菜单…";                 AppendMenuW(m, MF_STRING, IDM_FULLMENU, s.c_str());
     TrackPopupMenu(m, TPM_RIGHTBUTTON, sx, sy, 0, hwnd, nullptr);
@@ -7490,6 +7813,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ThumbFeedTick();
             return 0;
         }
+        if (wp == 14) {         // TabExplorerC 的标记表改了：立刻跟着刷新
+            ULONGLONG before = g_tabStamp;
+            TabMarksLoad(true);
+            if (g_tabStamp != before) {
+                SortExtrasByMark();     // 标记改了：文件夹格子跟着重排
+                UpdateStatusText();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
         if (wp == 13) {         // 尺寸探测分批推进（慢盘上不让界面卡死）
             ProbeTick();
             return 0;
@@ -8114,12 +8447,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_SORT_NAME_ASC:
         case IDM_SORT_NAME_DESC:
         case IDM_SORT_TIME_ASC:
-        case IDM_SORT_TIME_DESC: {
+        case IDM_SORT_TIME_DESC:
+        case IDM_SORT_MARK: {
             int sm = (id == IDM_SORT_NAME_ASC) ? 0 : (id == IDM_SORT_NAME_DESC) ? 1
-                     : (id == IDM_SORT_TIME_ASC) ? 2 : 3;
+                     : (id == IDM_SORT_TIME_ASC) ? 2 : (id == IDM_SORT_TIME_DESC) ? 3 : 4;
             if (sm != g.sortMode) {
                 g.sortMode = sm;
-                RefreshCurrent();     // 重扫当前目录 / 压缩包，按新规则排
+                RefreshCurrent();     // 重扫当前目录 / 压缩包，按新规则排（文件夹格子再按标记归一次组）
                 SaveConfig();
             }
             return 0;
@@ -8457,6 +8791,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     ShowWindow(g.hwnd, SW_SHOW);
     UpdateWindow(g.hwnd);
     SetTimer(g.hwnd, 8, 40, nullptr);   // 动画 webp 播放时钟（没动图时空转，开销很小）
+    SetTimer(g.hwnd, 14, 2000, nullptr);   // 每 2 秒对一次 TabExplorerC 的标记表（只读、增量）
+    TabMarksLoad(true);                      // 启动时先把标记表读进来
 
     {
         RECT rc;
