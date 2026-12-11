@@ -832,6 +832,11 @@ struct App {
 
     std::thread worker;
     std::mutex m;
+    // zip 的读取（miniz extract）和「关包」（mz_zip_reader_end + 删对象）必须互斥：
+    // 以前回上级目录时 UI 线程直接 CloseAllZips，后台解码线程正在同一个包里抽条目，
+    // 结果是 miniz 内部状态被同时读和销毁 → 访问冲突，看几张压缩包就崩。
+    // 约定加锁顺序：先 m，再 zipM；只拿 zipM 的地方不许回头去拿 m。
+    std::mutex zipM;
     std::condition_variable cv;
     std::deque<Job> q;
     bool quit;
@@ -1287,6 +1292,7 @@ static bool WicOpenMem(const unsigned char* data, size_t n, int frame, Com<IWICB
 }
 
 static bool ZipEntryData(int arc, int idx, std::vector<unsigned char>& out) {
+    std::lock_guard<std::mutex> zl(g.zipM);   // 和 CloseAllZips 互斥，别在别人关包时抽条目
     if (arc < 0 || arc >= (int)g.zips.size() || !g.zips[arc]->open) return false;
     size_t len = 0;
     void* p = mz_zip_reader_extract_to_heap(&g.zips[arc]->z, (mz_uint)idx, &len, 0);
@@ -1538,6 +1544,7 @@ static void WorkerLoop() {
             if (job.kind == 1) {
                 wchar_t b[32];
                 swprintf(b, 32, L"|%d|%d", pg.rot, job.targetW);
+                std::lock_guard<std::mutex> zl(g.zipM);   // 取包路径也在这把锁下，防止和 CloseAllZips 撞车
                 cacheKey = (pg.zipIdx >= 0 && pg.zipArc >= 0 && pg.zipArc < (int)g.zips.size()
                             ? g.zips[pg.zipArc]->path + L"#" + pg.name
                             : pg.fsPath) + L"|" + pg.sizeText + b + (g.autoExif ? L"|e" : L"|n");
@@ -3106,6 +3113,7 @@ static bool PagesContainPath(const std::wstring& path) {
 }
 
 static void CloseAllZips() {
+    std::lock_guard<std::mutex> zl(g.zipM);   // 等后台这一条解码抽完再关，避免 miniz 状态被同时销毁
     for (size_t i = 0; i < g.zips.size(); i++) {
         if (g.zips[i]->open) { mz_zip_reader_end(&g.zips[i]->z); g.zips[i]->open = false; }
         if (g.zips[i]->h != INVALID_HANDLE_VALUE) { CloseHandle(g.zips[i]->h); g.zips[i]->h = INVALID_HANDLE_VALUE; }
@@ -3155,12 +3163,16 @@ static int AddZip(const std::wstring& path) {
         return -1;
     }
     a->open = true;
-    g.zips.push_back(a);
-    return (int)g.zips.size() - 1;
+    {
+        std::lock_guard<std::mutex> zl(g.zipM);   // g.zips 的增删都在这把锁下面，后台线程不会读到半截
+        g.zips.push_back(a);
+        return (int)g.zips.size() - 1;
+    }
 }
 
 static bool ListZipImages(int arc, std::vector<Page>& out) {
     out.clear();
+    std::lock_guard<std::mutex> zl(g.zipM);
     if (arc < 0 || arc >= (int)g.zips.size() || !g.zips[arc]->open) return false;
     struct Ent { std::wstring name; int idx; unsigned long long usize; unsigned long long t; };
     std::vector<Ent> ents;
