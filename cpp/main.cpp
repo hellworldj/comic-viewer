@@ -1139,7 +1139,10 @@ static bool DecodeFrameEx(IWICBitmapSource* fr, int targetW, int orient, int rot
         W = (int)sw; H = (int)sh;
     }
 
-    int tw = (targetW > 0 && targetW < W) ? targetW : W;
+    // 目标宽比原图宽时也要真的放大：分片（band）是先把整图缩到 tw 再按显示高比例切片，
+    // 如果这里不放大（tw 被夹回原图宽），片子的纵向比例就和显示高度对不上，
+    // 放大显示的长图会被纵向拉长（「图片部分被拉长了」就是这么来的）。
+    int tw = (targetW > 0) ? targetW : W;
     if (tw < 1) tw = 1;
     if (tw > 8192) tw = 8192;
 
@@ -1776,7 +1779,7 @@ static void LayoutPages() {
         }
         int dw;
         if (g.mode == 2) dw = (int)((long long)ew * g.zoomPct / 100);
-        else if (g.mode == 3) dw = uniform;
+        else if (g.mode == 3) dw = (uniform < ew) ? uniform : ew;   // 统一宽度：宽图缩到基准，比基准窄的图不放大（放大后整张变得又细又长）
         else if (g.mode == 1) dw = g.fixedW;
         else if (g.mode == 4) {
             dw = availW;                       // 适应窗口宽度：宽度正好铺满，高度超过一屏就往下滚
