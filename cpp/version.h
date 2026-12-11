@@ -9,19 +9,19 @@
 #define VIEWER_VERSION_H
 
 #define APP_VER_MAJOR 3
-#define APP_VER_MINOR 9
-#define APP_VER_PATCH 9
+#define APP_VER_MINOR 10
+#define APP_VER_PATCH 0
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.9.9"
-#define APP_VER_WSTR L"3.9.9"
+#define APP_VER_STR  "3.10.0"
+#define APP_VER_WSTR L"3.10.0"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
 #define APP_VER_DATE "2026-12-11"
 #define APP_VER_DATE_WSTR L"2026-12-11"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE "图片右键一级菜单直接给显示方式整组（适应窗口/固定宽度/统一宽度/1:1/缩放）"
-#define APP_VER_NOTE_WSTR L"图片右键一级菜单直接给显示方式整组（适应窗口/固定宽度/统一宽度/1:1/缩放）"
+#define APP_VER_NOTE "适应窗口宽度/高度；放大缩小与百分比收进二级菜单，可手填百分比"
+#define APP_VER_NOTE_WSTR L"适应窗口宽度/高度；放大缩小与百分比收进二级菜单，可手填百分比"
 
 #endif // VIEWER_VERSION_H

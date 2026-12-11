@@ -1766,7 +1766,15 @@ static void LayoutPages() {
         if (g.mode == 2) dw = (int)((long long)ew * g.zoomPct / 100);
         else if (g.mode == 3) dw = uniform;
         else if (g.mode == 1) dw = g.fixedW;
-        else {
+        else if (g.mode == 4) {
+            dw = availW;                       // 适应窗口宽度：宽度正好铺满，高度超过一屏就往下滚
+        } else if (g.mode == 5) {
+            // 适应窗口高度：按可用高度等比放大 / 缩小，宽度可能超出窗口被裁掉
+            int availH5 = PageAreaH() - 2 * gp;
+            if (availH5 < 16) availH5 = 16;
+            dw = (eh > 0) ? (int)((long long)availH5 * ew / eh) : availW;
+            if (dw < 16) dw = 16;
+        } else {
             // 适应窗口（ACDSee 的「最佳宽高比」）：按原图宽高比把整页塞进预览区，
             // 宽和高都不能超，图小于窗口时也放大到刚好占满一边，其它页跟着同比例显示。
             dw = availW;
@@ -5943,8 +5951,8 @@ static void LoadConfig() {
     if (g.batch != 5 && g.batch != 10 && g.batch != 20) g.batch = 10;
     if (g.fontLevel < 1 || g.fontLevel > 4) g.fontLevel = 2;
     if (g.fixedW < 200) g.fixedW = 200;
-    if (g.zoomPct < 40) g.zoomPct = 40;
-    if (g.zoomPct > 400) g.zoomPct = 400;
+    if (g.zoomPct < 10) g.zoomPct = 10;
+    if (g.zoomPct > 1600) g.zoomPct = 1600;
     if (g.posPage < 0) g.posPage = 0;
     {
         int tw = IniInt(L"app", L"treew", 0);
@@ -6003,7 +6011,9 @@ enum {
     IDM_MULTI_ALL, IDM_MULTI_NONE, IDM_MULTI_INV,
     IDM_BATCH_L90, IDM_BATCH_R90, IDM_BATCH_FLIPV, IDM_BATCH_FLIPH, IDM_BATCH_JOIN,
     IDM_BATCH_EXT, IDM_BATCH_PREFIX, IDM_BATCH_SUFFIX, IDM_NEXTBOOK, IDM_STARTMEM, IDM_SETSTART,
-    IDM_FIND, IDM_SINGLE, IDM_ABOUT
+    IDM_FIND, IDM_SINGLE, IDM_ABOUT,
+    // 显示方式的三个「适应窗口」变体 + 缩放百分比
+    IDM_FITW, IDM_FITH, IDM_ZP_BASE, IDM_ZPT_MANUAL = IDM_ZP_BASE + 12
 };
 
 // 按作者整理的命名/分隔规则设置框（自绘小窗口，无资源依赖）
@@ -6418,6 +6428,22 @@ static void PaintMagnifier(HDC dc) {
     }
 }
 
+// 按百分比缩放（内部走 mode=2「实际尺寸」那套像素缩放）：10% ~ 1600%
+static const int kZPresets[12] = {1600, 800, 400, 200, 150, 100, 75, 66, 50, 33, 25, 10};
+
+static void SetZoomPct(int pct) {
+    if (pct < 10) pct = 10;
+    if (pct > 1600) pct = 1600;
+    g.mode = 2;
+    g.zoomPct = pct;
+    {
+        std::unique_lock<std::mutex> lk(g.m);
+        for (size_t i = 0; i < g.pages.size(); i++) { g.pages[i].dib.Free(); g.pages[i].decodedW = 0; }
+    }
+    RelayoutAndRedraw();
+    SaveConfig();
+}
+
 static void ShowMenu(HWND hwnd) {
     POINT pt;
     GetCursorPos(&pt);
@@ -6507,6 +6533,8 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_STRING, IDM_ZOOM_IN, L"放大");
     AppendMenuW(m, MF_STRING, IDM_ZOOM_OUT, L"缩小");
     AppendMenuW(m, MF_STRING | (g.mode == 0 ? MF_CHECKED : 0), IDM_FIT, L"适应窗口");
+    AppendMenuW(m, MF_STRING | (g.mode == 4 ? MF_CHECKED : 0), IDM_FITW, L"适应窗口宽度（宽度铺满）");
+    AppendMenuW(m, MF_STRING | (g.mode == 5 ? MF_CHECKED : 0), IDM_FITH, L"适应窗口高度（高度铺满）");
     AppendMenuW(m, MF_STRING | (g.mode == 1 ? MF_CHECKED : 0), IDM_FIXW, L"固定图片宽度");
     AppendMenuW(m, MF_STRING | (g.mode == 3 ? MF_CHECKED : 0), IDM_UNIW, L"统一宽度（全本同宽，大图缩到最窄那张）");
     AppendMenuW(m, MF_STRING, IDM_ACTUAL, L"原始大小 1:1（按像素看）");
@@ -6579,13 +6607,29 @@ static void ShowPageMenu(HWND hwnd, int sx, int sy) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     // 看图最常用的显示方式整组放到一级菜单最前面，不用再进「更多菜单…」翻
     AppendMenuW(m, MF_STRING | (g.mode == 0 ? MF_CHECKED : 0), IDM_FIT, L"适应窗口（整张等比塞进屏幕）");
-    AppendMenuW(m, MF_STRING | (g.mode == 1 ? MF_CHECKED : 0), IDM_FIXW, L"固定图片宽度（宽度铺满，高的往下滚）");
+    AppendMenuW(m, MF_STRING | (g.mode == 4 ? MF_CHECKED : 0), IDM_FITW, L"适应窗口宽度（宽度铺满，高的往下滚）");
+    AppendMenuW(m, MF_STRING | (g.mode == 5 ? MF_CHECKED : 0), IDM_FITH, L"适应窗口高度（高度铺满，宽的裁掉）");
+    AppendMenuW(m, MF_STRING | (g.mode == 1 ? MF_CHECKED : 0), IDM_FIXW, L"固定图片宽度（记住宽度，缩略图跟着同宽）");
     AppendMenuW(m, MF_STRING | (g.mode == 3 ? MF_CHECKED : 0), IDM_UNIW, L"统一宽度（全本同宽，大图缩到最窄那张）");
-    AppendMenuW(m, MF_STRING | (g.mode == 2 ? MF_CHECKED : 0), IDM_ACTUAL, L"原始大小 1:1（按像素看）");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, IDM_ZOOM_IN, L"放大（Ctrl+滚轮也行）");
-    AppendMenuW(m, MF_STRING, IDM_ZOOM_OUT, L"缩小");
-    AppendMenuW(m, MF_STRING, IDM_ZOOM_RESET, L"恢复 100%");
+    AppendMenuW(m, MF_STRING | ((g.mode == 2 && g.zoomPct == 100) ? MF_CHECKED : 0), IDM_ACTUAL, L"实际尺寸 1:1（按像素看）");
+    // 放大 / 缩小 / 百分比这一堆收进二级菜单，一级只留一行「缩放比例（现在 x%）」
+    {
+        HMENU subZ = CreatePopupMenu();
+        AppendMenuW(subZ, MF_STRING, IDM_ZOOM_IN, L"放大（+ 或 Ctrl+滚轮）");
+        AppendMenuW(subZ, MF_STRING, IDM_ZOOM_OUT, L"缩小（-）");
+        AppendMenuW(subZ, MF_SEPARATOR, 0, nullptr);
+        for (int zi = 0; zi < 12; zi++) {
+            wchar_t zb[32];
+            swprintf(zb, 32, L"%d%%", kZPresets[zi]);
+            UINT zf = (g.mode == 2 && g.zoomPct == kZPresets[zi]) ? MF_CHECKED : 0;
+            AppendMenuW(subZ, MF_STRING | zf, IDM_ZP_BASE + zi, zb);
+        }
+        AppendMenuW(subZ, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(subZ, MF_STRING, IDM_ZPT_MANUAL, L"手动输入百分比…");
+        wchar_t zt[64];
+        swprintf(zt, 64, L"缩放比例（现在 %d%%）", g.mode == 2 ? g.zoomPct : 100);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)subZ, zt);
+    }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     std::wstring s;
     // 这一组只改「当前这一页的显示方向」，不到磁盘
@@ -7878,8 +7922,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         if (GetKeyState(VK_CONTROL) & 0x8000) {
             int pct = g.zoomPct + (delta > 0 ? 10 : -10);
-            if (pct < 40) pct = 40;
-            if (pct > 400) pct = 400;
+            if (pct < 10) pct = 10;
+            if (pct > 100) pct = 100;
             if (pct != g.zoomPct) {
                 g.zoomPct = pct;
                 g.mode = 2;
@@ -8451,6 +8495,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_COMMAND: {
         int id = LOWORD(wp);
+        if (id >= IDM_ZP_BASE && id < IDM_ZP_BASE + 12) { SetZoomPct(kZPresets[id - IDM_ZP_BASE]); return 0; }
         switch (id) {
         case IDM_OPEN_DIR: OpenFolderDlg(); return 0;
         case IDM_OPEN_FILE: OpenFileDlg(); return 0;
@@ -8538,14 +8583,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case IDM_CONV_JPG: BatchConvert(hwnd, true); return 0;
         case IDM_CONV_PNG: BatchConvert(hwnd, false); return 0;
         case IDM_FIT:
+        case IDM_FITW:
+        case IDM_FITH:
         case IDM_FIXW:
         case IDM_UNIW: {
-            g.mode = (id == IDM_FIT) ? 0 : (id == IDM_FIXW) ? 1 : 3;
+            g.mode = (id == IDM_FIT) ? 0 : (id == IDM_FITW) ? 4 : (id == IDM_FITH) ? 5
+                     : (id == IDM_FIXW) ? 1 : 3;
             if (g.mode == 1 && g.fixedW < 200) g.fixedW = 1400;
             std::unique_lock<std::mutex> lk(g.m);
             for (size_t i = 0; i < g.pages.size(); i++) { g.pages[i].dib.Free(); g.pages[i].decodedW = 0; }
             lk.unlock();
             RelayoutAndRedraw();
+            SaveConfig();
             return 0;
         }
         case IDM_ZOOM_IN:
@@ -8635,10 +8684,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case IDM_ZOOM_RESET: {
-            g.zoomPct = 100;
-            g.mode = 0;
-            DropDecoded();
-            RelayoutAndRedraw();
+            SetZoomPct(100);
+            return 0;
+        }
+        case IDM_ZPT_MANUAL: {
+            std::wstring v;
+            if (!PromptBox(hwnd, L"缩放百分比",
+                           L"输入 10 ~ 1600（150 就是 1.5 倍；100 等于实际尺寸）",
+                           std::to_wstring(g.mode == 2 ? g.zoomPct : 100), v))
+                return 0;
+            int pct = _wtoi(v.c_str());
+            if (pct > 0) SetZoomPct(pct);
             return 0;
         }
         case IDM_B5: g.batch = 5; SyncVisible(); return 0;
