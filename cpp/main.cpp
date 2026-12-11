@@ -852,6 +852,7 @@ struct App {
     std::vector<ZipArc*> zips;     // 所有打开过的 zip/cbz（连读时要多个并存）
     std::vector<Source> sources;   // 当前播放列表：当前书 + 连读追加的下一本
     int curSrc;
+    int chainIdx;                  // 连读链上「现在这本」在 sources 里的下标；curSrc 只在打开时置 0，不跟着连读走
     bool continueNext;             // 漫画模式：读完这本书自动接下一个文件夹（/压缩包）
     bool showHidden;               // 连隐藏文件、隐藏文件夹一起列出来
     bool rememberLast;             // 启动时沿用上次的目录和窗口大小；关掉则每次都用默认目录 + 右侧 1/5 窗口
@@ -905,7 +906,7 @@ struct App {
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
             stHint(L"滚轮连续看图 · 双击切三栏 · 右键出菜单 · 拖图片/压缩包进来直接打开"),
-            curSrc(0), continueNext(false), showHidden(false), rememberLast(false), singleInst(false), appending(false), zoomPct(100), posPage(0),
+            curSrc(0), chainIdx(0), continueNext(false), showHidden(false), rememberLast(false), singleInst(false), appending(false), zoomPct(100), posPage(0),
             pendingRestore(true) {
         ZeroMemory(&rect1, sizeof(rect1));
         ZeroMemory(&rect3, sizeof(rect3));
@@ -3862,6 +3863,7 @@ static void ResetSources() {
     CloseAllZips();
     g.sources.clear();
     g.curSrc = 0;
+    g.chainIdx = 0;
 }
 
 static void PushSource(int kind, const std::wstring& path, const std::wstring& label, const std::wstring& origin, int arc) {
@@ -7651,7 +7653,8 @@ static bool NextSiblingBook(const std::wstring& origin, std::wstring* out, int* 
 static void MaybeAppendNext() {
     if (!g.continueNext || g.appending) return;
     if (g.sources.empty() || g.pages.empty()) return;
-    if (g.curSrc + 1 < (int)g.sources.size()) return;
+    if (g.chainIdx < 0 || g.chainIdx >= (int)g.sources.size()) g.chainIdx = (int)g.sources.size() - 1;
+    if (g.chainIdx + 1 < (int)g.sources.size()) return;
     if (g.totalH - (g.scroll + PageAreaH()) > PageAreaH() / 3) return;
 
     // 这本还有没建出来的页（几百张的大目录只先建 100 页）：先把剩下的读出来，
@@ -7661,8 +7664,8 @@ static void MaybeAppendNext() {
 
     std::wstring next;
     int kind = 0;
-    if (!NextSiblingBook(g.sources[g.curSrc].origin, &next, &kind)) {
-        LogL(L"append: 找不到下一本 origin=" + g.sources[g.curSrc].origin);
+    if (!NextSiblingBook(g.sources[g.chainIdx].origin, &next, &kind)) {
+        LogL(L"append: 找不到下一本 origin=" + g.sources[g.chainIdx].origin);
         g.appending = false; return;
     }
     LogL(L"append: 下一本=" + next + L" kind=" + std::to_wstring(kind));
@@ -7682,6 +7685,7 @@ static void MaybeAppendNext() {
 
     int si = (int)g.sources.size();
     PushSource(kind, next, FileNameOf(next), next, arc);
+    g.chainIdx = si;                 // 连读往前挪一本，下次接的是这一本的下一本
     for (size_t i = 0; i < more.size(); i++) {
         more[i].srcIdx = si;
         g.pages.push_back(more[i]);
