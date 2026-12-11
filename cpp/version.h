@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 10
-#define APP_VER_PATCH 1
+#define APP_VER_PATCH 2
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.10.1"
-#define APP_VER_WSTR L"3.10.1"
+#define APP_VER_STR  "3.10.2"
+#define APP_VER_WSTR L"3.10.2"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
 #define APP_VER_DATE "2026-12-11"
 #define APP_VER_DATE_WSTR L"2026-12-11"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE "修复：尺寸探回后尾部页仍按占位比例显示（看着被压扁）"
-#define APP_VER_NOTE_WSTR L"修复：尺寸探回后尾部页仍按占位比例显示（看着被压扁）"
+#define APP_VER_NOTE "统一宽度至少占画图区 60%，不再被一张窄图拖成细条"
+#define APP_VER_NOTE_WSTR L"统一宽度至少占画图区 60%，不再被一张窄图拖成细条"
 
 #endif // VIEWER_VERSION_H

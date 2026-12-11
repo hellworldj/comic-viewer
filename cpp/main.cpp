@@ -1741,8 +1741,11 @@ static void LayoutPages() {
             if (uniform == 0 || w < uniform) uniform = w;
         }
         if (uniform <= 0) uniform = availW;
-        // 基准再窄也留个下限，否则一张怪图就能把整本压成一根 16px 宽的长条
+        // 基准再窄也留个下限，否则一张怪图就能把整本压成一根 16px 宽的长条。
+        // 另外按用户要求：统一宽度至少占画图区宽度的 60%，不能因为某一张窄图把整本缩成小条。
         int floorW = MulDiv(160, g.dpi, 96);
+        int floor60 = (int)((long long)availW * 60 / 100);
+        if (floor60 > floorW) floorW = floor60;
         if (uniform < floorW) uniform = floorW;
         if (uniform > availW) uniform = availW;    // 最窄那张都比视口宽，就只能铺满视口
     }
