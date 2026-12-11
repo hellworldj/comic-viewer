@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 10
-#define APP_VER_PATCH 3
+#define APP_VER_PATCH 4
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.10.3"
-#define APP_VER_WSTR L"3.10.3"
+#define APP_VER_STR  "3.10.4"
+#define APP_VER_WSTR L"3.10.4"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
 #define APP_VER_DATE "2026-12-11"
 #define APP_VER_DATE_WSTR L"2026-12-11"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE "统一宽度只缩不放：窄图不再被放大后变得又细又长"
-#define APP_VER_NOTE_WSTR L"统一宽度只缩不放：窄图不再被放大后变得又细又长"
+#define APP_VER_NOTE "换模式/改宽度时整页重解分片，修分片图被压扁或被拉长"
+#define APP_VER_NOTE_WSTR L"换模式/改宽度时整页重解分片，修分片图被压扁或被拉长"
 
 #endif // VIEWER_VERSION_H

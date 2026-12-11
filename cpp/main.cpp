@@ -1814,7 +1814,11 @@ static void LayoutPages() {
         p.dispW = dw; p.dispH = dh; p.y = y;
 
         int nb = dh > kBandTrigger ? (dh + kBandDispH - 1) / kBandDispH : 0;
-        if (nb != p.bandCount) {
+        // 分片位图是按「解码时的显示宽」切好的，显示宽一变（换看图模式 / 拉分隔条 / 缩放）
+        // 就得整页重解，否则旧片子按新宽度贴上去，纵向比例对不上 → 看着被压扁或被拉长。
+        // 只比 bandCount 不够：从 3000px 高换到 5000px 高时片数可能不变，比例却变了。
+        bool widthChanged = (nb > 0 || p.bandCount > 0) && p.decodedW > 0 && p.decodedW != dw;
+        if (nb != p.bandCount || widthChanged) {
             std::unique_lock<std::mutex> lk(g.m);
             p.dib.Free();
             FreePageBands(p);
