@@ -1,28 +1,26 @@
-# 第三方库与免责声明
+# 构建依赖说明
 
-本仓库 `cpp/` 目录下的源码依赖两个第三方库，版权归原作者，按各自许可证使用。
+本仓库 `cpp/` 的源码依赖两个第三方库。仓库只管源码，二进制不入库。
 
-## miniz（源码随仓库提供）
+## miniz（源码已入库）
 
-- 位置：`cpp/third_party/`（`miniz.c` / `miniz.h` / `miniz_common.h` / `miniz_export.h` / `miniz_tdef.*` / `miniz_tinfl.*` / `miniz_zip.*`）
-- 用途：读写 zip / cbz 压缩包，随机访问包内条目，不解整包到内存
-- 版权：Copyright 2013-2014 RAD Game Tools and Valve Software；Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
-- 许可证：MIT
-- 上游：https://github.com/richgel999/miniz
+- 位置：`cpp/third_party/`，10 个文件：`miniz.c`、`miniz.h`、`miniz_common.h`、`miniz_export.h`、`miniz_tdef.c/.h`、`miniz_tinfl.c/.h`、`miniz_zip.c/.h`
+- 作用：随机访问 zip / cbz 条目，按偏移读文件、不整包进内存
+- 来源：https://github.com/richgel999/miniz （MIT，Copyright 2013-2014 RAD Game Tools and Valve Software）
+- 编译：`build.bat` 第 [2/4] 步用 `gcc -std=c99 -O2` 单独编这 4 个 `.c`
 
-## libwebp（二进制库不入库）
+## libwebp（二进制不入库，需自备）
 
-- 用途：解码 webp 图片
-- 版权：Copyright 2010 Google Inc.
-- 许可证：BSD 3-Clause
-- 上游：https://chromium.googlesource.com/webm/libwebp
-- 说明：`libwebp.a` / `libwebpdemux.a` / `libsharpyuv.a` 为构建产物，仓库不存放；编译前需自行准备，放到 `cpp/third_party/webp/`（`webp/*.h` 头文件 + 三个 `.a`），或改用系统已装的 libwebp 开发包。
+- 作用：解码 webp
+- 来源：https://chromium.googlesource.com/webm/libwebp （BSD 3-Clause，Copyright 2010 Google Inc.）
+- 放到 `cpp/third_party/webp/`：
+  - `webp/*.h`（`decode.h`、`demux.h`、`types.h` 等头文件，目录层级就是 `webp/webp/*.h`）
+  - `libwebp.a`、`libwebpdemux.a`、`libsharpyuv.a`
+- 链接参数见 `build.bat` 第 [3/4] 步：`-L third_party\webp -lwebpdemux -lwebp -lsharpyuv`
+- 少了这三个 `.a` 会在链接阶段报 `cannot find -lwebp`；只缺头文件则先报 `webp/decode.h: No such file`
 
-## 项目自身免责声明
+## 其它
 
-1. 本程序按「现状」提供，不附带任何明示或暗示的担保，包括但不限于适销性、特定用途适用性和不侵权担保。
-2. 使用本程序产生的任何风险由使用者自行承担，包括文件被移动、重命名、转换格式、删除或损坏，以及由此带来的业务或数据损失。作者不对任何直接的、间接的、偶然的或后果性损失承担责任。
-3. 本程序具备批量重命名、批量转格式、删除等会改动磁盘内容的操作。执行前请自行确认目标目录，重要文件先做备份；不要在没有备份的目录上试批量操作。
-4. 程序会读写自身目录下的 `config_cpp.ini`、`sizecache.dat`、`thumbdb2.dat`、`stall.log`、`crash_*.log/.dmp` 等运行数据文件；这些文件只用于保存设置、缓存与排错信息。
-5. 本程序不联网、不上传任何文件；解析压缩包、图片均由本机完成。
-6. 转载、分发或再发布本程序或其衍生版本时，请保留本文件与上述第三方许可证信息。
+- 构建环境：MinGW-w64（`build.bat` 里 `MINGW` 变量指到 `bin` 目录），静态链接 libgcc / libstdc++
+- 目标系统：Windows 7 及以上（`-D_WIN32_WINNT=0x0601`）
+- 仓库里的 `resources.rc` 引用 `version.h`，版本号只改 `version.h` 这一处

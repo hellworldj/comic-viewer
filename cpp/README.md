@@ -515,8 +515,8 @@ Windows 本机可用 MSYS2 / winlibs 的 mingw-w64（**一定选 msvcrt 运行�
 - 顺带压掉了切模式时的抖动：摆窗口会触发 `WM_SIZE`，原来那边会整屏重排一次，切模式的代码下面又排一次，同一帧排两遍；现在切模式期间挂起 `WM_SIZE` 的重排，只排一次。
 - 实测（3440×1440，150% 缩放，`pane3pct=55`）：单栏 `x=2752 w=688`（右边缘正好 3440）→ TAB 三栏 `x=774 w=1892`（=3440×55%，居中）→ TAB 回单栏又回到 `2752,688` → 再 TAB 三栏还是 `774,1892`。关窗口后 ini 里 `s1w=688 / p3w=1892 / pane3pct=55` 都写好了。
 
-## 第三方库与免责声明
+## 构建依赖
 
-- 依赖 miniz（MIT，Copyright 2013-2014 RAD Game Tools and Valve Software / Rich Geldreich）读写 zip；依赖 libwebp（BSD 3-Clause，Copyright 2010 Google Inc.）解码 webp，二进制库不入库。完整许可证与说明见仓库 `cpp/THIRD_PARTY.md`。
-- 本程序按「现状」提供，不附带任何担保；使用风险由使用者自行承担，包括批量重命名、转格式、删除等操作造成的数据损失。作者不承担由此产生的任何直接或间接责任。重要文件请先备份。
-- 程序不联网、不上传文件；只在自身目录读写 `config_cpp.ini`、`sizecache.dat`、`thumbdb2.dat`、`stall.log`、`crash_*.log/.dmp` 这些本地运行数据。
+- miniz（MIT，源码已随仓库提供）：`cpp/third_party/`，负责 zip/cbz 随机读；`build.bat` 第 [2/4] 步单独编译
+- libwebp（BSD 3-Clause，二进制不入库）：需放到 `cpp/third_party/webp/`（`webp/*.h` + `libwebp.a`、`libwebpdemux.a`、`libsharpyuv.a`），否则链接阶段报 `cannot find -lwebp`
+- 详细路径、编译参数、缺少依赖时的报错见 `cpp/THIRD_PARTY.md`
