@@ -6577,6 +6577,10 @@ static void ShowPageMenu(HWND hwnd, int sx, int sy) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | MF_DISABLED, 0, title);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    // 看图最常用的两个显示方式放到一级菜单最前面，不用再进「更多菜单…」翻
+    AppendMenuW(m, MF_STRING | (g.mode == 0 ? MF_CHECKED : 0), IDM_FIT, L"适应窗口（整张等比塞进屏幕）");
+    AppendMenuW(m, MF_STRING | (g.mode == 2 ? MF_CHECKED : 0), IDM_ACTUAL, L"原始大小 1:1（按像素看）");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     std::wstring s;
     // 这一组只改「当前这一页的显示方向」，不到磁盘
     s = L"仅本页：左转 90°（逆时针，只改显示）"; AppendMenuW(m, MF_STRING, IDM_ROT_L, s.c_str());
