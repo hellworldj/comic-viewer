@@ -1,1 +1,3 @@
-404: Not Found
+#ifndef MINIZ_EXPORT
+#define MINIZ_EXPORT
+#endif

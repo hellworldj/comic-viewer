@@ -514,3 +514,9 @@ Windows 本机可用 MSYS2 / winlibs 的 mingw-w64（**一定选 msvcrt 运行�
 - 单栏有自己的记忆格子 `[win] s1x / s1y / s1w / s1h`，切回单栏即恢复，并且位置一律算成 `工作区右边 - 宽度`，所以**单栏永远贴在屏幕最右边**，不会被三栏的宽度带到中间去。
 - 顺带压掉了切模式时的抖动：摆窗口会触发 `WM_SIZE`，原来那边会整屏重排一次，切模式的代码下面又排一次，同一帧排两遍；现在切模式期间挂起 `WM_SIZE` 的重排，只排一次。
 - 实测（3440×1440，150% 缩放，`pane3pct=55`）：单栏 `x=2752 w=688`（右边缘正好 3440）→ TAB 三栏 `x=774 w=1892`（=3440×55%，居中）→ TAB 回单栏又回到 `2752,688` → 再 TAB 三栏还是 `774,1892`。关窗口后 ini 里 `s1w=688 / p3w=1892 / pane3pct=55` 都写好了。
+
+## 第三方库与免责声明
+
+- 依赖 miniz（MIT，Copyright 2013-2014 RAD Game Tools and Valve Software / Rich Geldreich）读写 zip；依赖 libwebp（BSD 3-Clause，Copyright 2010 Google Inc.）解码 webp，二进制库不入库。完整许可证与说明见仓库 `cpp/THIRD_PARTY.md`。
+- 本程序按「现状」提供，不附带任何担保；使用风险由使用者自行承担，包括批量重命名、转格式、删除等操作造成的数据损失。作者不承担由此产生的任何直接或间接责任。重要文件请先备份。
+- 程序不联网、不上传文件；只在自身目录读写 `config_cpp.ini`、`sizecache.dat`、`thumbdb2.dat`、`stall.log`、`crash_*.log/.dmp` 这些本地运行数据。
