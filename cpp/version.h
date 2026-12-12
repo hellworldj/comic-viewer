@@ -9,19 +9,19 @@
 #define VIEWER_VERSION_H
 
 #define APP_VER_MAJOR 3
-#define APP_VER_MINOR 10
-#define APP_VER_PATCH 6
+#define APP_VER_MINOR 11
+#define APP_VER_PATCH 0
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.10.6"
-#define APP_VER_WSTR L"3.10.6"
+#define APP_VER_STR  "3.11.0"
+#define APP_VER_WSTR L"3.11.0"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
-#define APP_VER_DATE "2026-12-11"
-#define APP_VER_DATE_WSTR L"2026-12-11"
+#define APP_VER_DATE "2026-12-12"
+#define APP_VER_DATE_WSTR L"2026-12-12"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE "修崩溃：关压缩包与后台抽条目互斥（miniz 同时被读和销毁导致 0xC0000005）"
-#define APP_VER_NOTE_WSTR L"修崩溃：关压缩包与后台抽条目互斥（miniz 同时被读和销毁导致 0xC0000005）"
+#define APP_VER_NOTE "标签联动：读 TabExplorerC.ini 的 [status]/[marks]，右键可定义标签、按标签筛选文件夹格子"
+#define APP_VER_NOTE_WSTR L"标签联动：读 TabExplorerC.ini 的 [status]/[marks]，右键可定义标签、按标签筛选文件夹格子"
 
 #endif // VIEWER_VERSION_H

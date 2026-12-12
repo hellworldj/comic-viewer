@@ -799,7 +799,8 @@ struct App {
     int orgSep;        // 归类分隔符位掩码：1=空格 2=下划线 4=竖线
     int orgKeep;       // 归组后子目录名：1=保留原名（作者 漫画名） 0=只留漫画名
     int pageGap;       // 页与页之间的间距（像素，0 = 紧贴）
-    int sortMode;      // 排序：0 名字升 1 名字降 2 修改时间升 3 修改时间降
+    int sortMode;      // 排序：0 名字升 1 名字降 2 修改时间升 3 修改时间降 4 按标记状态
+    int markFilter;    // 标签筛选（只看文件夹/压缩包格子）：-2 不限  -1 只看未标记  >=0 只看该状态 id
     int viewMode;      // 0 单栏 1 三栏
     int pane3Pct;      // 三栏窗口宽度占工作区的百分比（0 = 不按百分比，用记忆位置或自动撑开）
     RECT rect1, rect3; // 单栏 / 三栏各自的窗口位置，来回切换时各归各的
@@ -911,7 +912,7 @@ struct App {
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
             stHint(L"滚轮连续看图 · 双击切三栏 · 右键出菜单 · 拖图片/压缩包进来直接打开"),
-            curSrc(0), chainIdx(0), continueNext(false), showHidden(false), rememberLast(false), singleInst(false), appending(false), zoomPct(100), posPage(0),
+            curSrc(0), chainIdx(0), continueNext(false), showHidden(false), rememberLast(false), singleInst(false), appending(false), zoomPct(100), posPage(0), markFilter(-2),
             pendingRestore(true) {
         ZeroMemory(&rect1, sizeof(rect1));
         ZeroMemory(&rect3, sizeof(rect3));
@@ -1064,6 +1065,8 @@ static void ToggleViewMode();
 static void CollapseToBranch(const std::wstring& dir);
 static void FeedIfNearEnd();
 static void SortExtrasByMark();
+static bool ExtraPassesMarkFilter(const GridExtra& x);   // 标签筛选：文件夹/压缩包格子过不过
+static std::wstring MarkFilterLabel();                   // 当前筛选条件的显示名
 
 // ---------------------------------------------------------------- WIC
 // 阅读视角旋转用的变换（rot: 1=左转90 2=180 3=右转90）
@@ -2952,6 +2955,14 @@ static void CollectExtras(const std::wstring& dir, std::vector<GridExtra>& out) 
     std::sort(arcs.begin(), arcs.end(), less);
     for (size_t i = 0; i < dirs.size(); i++) out.push_back(dirs[i]);
     for (size_t i = 0; i < arcs.size(); i++) out.push_back(arcs[i]);
+    // 标签筛选：只保留命中的文件夹 / 压缩包（「按标记状态」排序在筛选之后再做，组序不变）
+    if (g.markFilter != -2 && !out.empty()) {
+        std::vector<GridExtra> keep;
+        keep.reserve(out.size());
+        for (size_t i = 0; i < out.size(); i++)
+            if (ExtraPassesMarkFilter(out[i])) keep.push_back(out[i]);
+        out.swap(keep);
+    }
 }
 
 // 「按标记状态」：只把最前面那一串文件夹格子按 TabExplorer 的 [status] 段归组，
@@ -4845,6 +4856,80 @@ static bool TabMarkOfPath(const std::wstring& path, std::wstring* textOut, COLOR
     return false;
 }
 
+// ------------------------------------------------- TabExplorerC 标记写入（右键定义标签）
+// [marks] 的键是「转小写 + 去掉末尾斜杠」的完整路径，和 TabExplorerC 自己写的一致。
+static std::wstring TabMarkKeyOf(const std::wstring& path) {
+    std::wstring k = path;
+    for (auto& c : k) c = (wchar_t)towlower(c);
+    while (k.size() > 3 && (k.back() == L'\\' || k.back() == L'/')) k.pop_back();
+    return k;
+}
+
+// 写完强制刷一次 INI 缓存：TabExplorerC 那边靠文件时间感知变化，越早落盘越早同步
+static void TabIniFlush(const std::wstring& f) {
+    WritePrivateProfileStringW(nullptr, nullptr, nullptr, f.c_str());
+    g_tabStamp = 0;
+    g_tabCheckAt = 0;
+    TabMarksLoad(true);
+}
+
+static bool TabMarkWrite(const std::wstring& path, int color, int status) {
+    std::wstring f = FindTabIni();
+    if (f.empty() || path.empty()) return false;
+    std::wstring k = TabMarkKeyOf(path);
+    wchar_t v[32];
+    swprintf(v, 32, L"%d,%d", color, status);
+    bool ok = WritePrivateProfileStringW(L"marks", k.c_str(), v, f.c_str()) != 0;
+    TabIniFlush(f);
+    return ok;
+}
+
+static bool TabMarkErase(const std::wstring& path) {
+    std::wstring f = FindTabIni();
+    if (f.empty() || path.empty()) return false;
+    std::wstring k = TabMarkKeyOf(path);
+    bool ok = WritePrivateProfileStringW(L"marks", k.c_str(), nullptr, f.c_str()) != 0;
+    TabIniFlush(f);
+    return ok;
+}
+
+// 新建状态：id 取现有最大值 + 1（[status] 段里 id=名称）
+static int TabStatusAdd(const std::wstring& name) {
+    std::wstring f = FindTabIni();
+    if (f.empty() || name.empty()) return -1;
+    TabMarksLoad(true);
+    int nid = 0;
+    for (size_t i = 0; i < g_tabSt.size(); i++) if (g_tabSt[i].id >= nid) nid = g_tabSt[i].id + 1;
+    wchar_t kb[32];
+    swprintf(kb, 32, L"%d", nid);
+    if (!WritePrivateProfileStringW(L"status", kb, name.c_str(), f.c_str())) return -1;
+    TabIniFlush(f);
+    return nid;
+}
+
+// 右键「标记」的目标：优先缩略图里选中的那张图（单图模式），否则是当前这本（目录）
+static std::wstring MarkTargetPath() {
+    if (g.selIndex >= 0 && g.selIndex < (int)g.pages.size() && !g.pages[(size_t)g.selIndex].fsPath.empty())
+        return g.pages[(size_t)g.selIndex].fsPath;
+    return g.dir;
+}
+
+static std::wstring MarkTargetLabel() {
+    std::wstring t = MarkTargetPath();
+    if (t.empty()) return L"";
+    return FileNameOf(t);
+}
+
+// 这个文件夹 / 压缩包是否通过当前标签筛选
+static bool ExtraPassesMarkFilter(const GridExtra& x) {
+    if (g.markFilter == -2) return true;
+    TabMarksLoad(false);
+    const TabMarkRow* m = TabMarkAt(x.path);
+    if (g.markFilter == -1) return m == nullptr;
+    if (!m) return false;
+    return m->status == g.markFilter;
+}
+
 // 某个文件夹 / 压缩包自己的标记状态序号（[status] 段里的位置）；没标返回 -1
 static int TabStatusOrderOfPath(const std::wstring& path) {
     TabMarksLoad(false);
@@ -4935,6 +5020,7 @@ static void UpdateStatusText() {
         g.stPage = b;
         if (p.rot == 1 || p.rot == 3) g.stPage += L"  ·  已旋转";
         else if (p.rot == 2) g.stPage += L"  ·  已倒转";
+        if (g.markFilter != -2) g.stPage += L"  ·  筛选：" + MarkFilterLabel();
         std::wstring lab;
         if (p.srcIdx >= 0 && p.srcIdx < (int)g.sources.size()) lab = g.sources[p.srcIdx].label;
         if (lab.empty()) lab = g.arcLabel;
@@ -5882,6 +5968,7 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", g.thumbFit); WritePrivateProfileStringW(L"app", L"thumbfit", b, f.c_str());
     swprintf(b, 64, L"%d", g.zoomPct); WritePrivateProfileStringW(L"app", L"zoom", b, f.c_str());
     swprintf(b, 64, L"%d", g.sortMode); WritePrivateProfileStringW(L"app", L"sort", b, f.c_str());
+    swprintf(b, 64, L"%d", g.markFilter); WritePrivateProfileStringW(L"app", L"markfilter", b, f.c_str());
     swprintf(b, 64, L"%d", g.slideMs); WritePrivateProfileStringW(L"app", L"slide", b, f.c_str());
     swprintf(b, 64, L"%d", g.magnifyOn ? 1 : 0); WritePrivateProfileStringW(L"app", L"mag", b, f.c_str());
     swprintf(b, 64, L"%d", g.magZoom); WritePrivateProfileStringW(L"app", L"magzoom", b, f.c_str());
@@ -5971,6 +6058,8 @@ static void LoadConfig() {
     g.pageGap = IniInt(L"app", L"gap", 8);        // 页间距，0 = 图与图紧贴
     g.sortMode = IniInt(L"app", L"sort", 0);      // 0 名字升 1 名字降 2 时间升 3 时间降 4 按标记状态
     if (g.sortMode < 0 || g.sortMode > 4) g.sortMode = 0;
+    g.markFilter = IniInt(L"app", L"markfilter", -2);   // 标签筛选：-2 全部  -1 只看未标记  >=0 该状态 id
+    if (g.markFilter < -2) g.markFilter = -2;
     g.slideMs = IniInt(L"app", L"slide", 3000);
     if (g.slideMs < 500 || g.slideMs > 60000) g.slideMs = 3000;
     g.magnifyOn = IniInt(L"app", L"mag", 0) != 0;
@@ -6047,7 +6136,12 @@ enum {
     IDM_BATCH_EXT, IDM_BATCH_PREFIX, IDM_BATCH_SUFFIX, IDM_NEXTBOOK, IDM_STARTMEM, IDM_SETSTART,
     IDM_FIND, IDM_SINGLE, IDM_ABOUT,
     // 显示方式的三个「适应窗口」变体 + 缩放百分比
-    IDM_FITW, IDM_FITH, IDM_ZP_BASE, IDM_ZPT_MANUAL = IDM_ZP_BASE + 12
+    IDM_FITW, IDM_FITH, IDM_ZP_BASE, IDM_ZPT_MANUAL = IDM_ZP_BASE + 12,
+    // 标记（写 TabExplorerC.ini）与标签筛选
+    IDM_MK_CLEAR = 1200, IDM_MK_NEW, IDM_MKF_ALL, IDM_MKF_NOMARK,
+    IDM_MK_BASE = 1240,      // +0..+19：按 [status] 段顺序套上状态 id
+    IDM_MKF_BASE = 1280,     // +0..+19：同上，用来筛选
+    IDM_MK_MAX = 20
 };
 
 // 按作者整理的命名/分隔规则设置框（自绘小窗口，无资源依赖）
@@ -6625,6 +6719,9 @@ static void ShowMenu(HWND hwnd) {
 }
 
 // 缩略图上右键：本页小菜单 + 直接给出「选中图片」的批量入口（不用再钻进更多菜单里找）
+static void AppendMarkMenus(HMENU m);          // 标记 / 标签筛选二级菜单（定义在后面）
+static std::wstring MarkFilterLabel();          // 当前筛选条件的显示名
+
 static void ShowPageMenu(HWND hwnd, int sx, int sy) {
     int idx = (g.selIndex >= 0) ? g.selIndex : TopPageIndex();
     int multiN = MultiCount();
@@ -6704,9 +6801,66 @@ static void ShowPageMenu(HWND hwnd, int sx, int sy) {
     AppendMenuW(subS, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(subS, MF_STRING | (g.sortMode == 4 ? MF_CHECKED : 0), IDM_SORT_MARK, L"按标记状态（只排文件夹格子）");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subS, L"排序");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMarkMenus(m);
     s = L"更多菜单…";                 AppendMenuW(m, MF_STRING, IDM_FULLMENU, s.c_str());
     TrackPopupMenu(m, TPM_RIGHTBUTTON, sx, sy, 0, hwnd, nullptr);
     DestroyMenu(m);
+}
+
+// 当前筛选条件的显示名（菜单标题用）
+static std::wstring MarkFilterLabel() {
+    if (g.markFilter == -2) return L"全部";
+    if (g.markFilter == -1) return L"只看未标记";
+    for (size_t i = 0; i < g_tabSt.size(); i++)
+        if (g_tabSt[i].id == g.markFilter) return g_tabSt[i].name;
+    return L"全部";
+}
+
+// 标记 / 标签筛选二级菜单：两边都挂在右键一级菜单，写完立刻生效（TabExplorerC.ini 是同一个文件）
+static void AppendMarkMenus(HMENU m) {
+    std::wstring tini = FindTabIni();
+    std::wstring tgt = MarkTargetPath();
+    std::wstring leaft = MarkTargetLabel();
+    HMENU subMk = CreatePopupMenu();
+    HMENU subFf = CreatePopupMenu();
+    if (tini.empty()) {
+        AppendMenuW(subMk, MF_STRING | MF_GRAYED, 0, L"没找到 TabExplorerC.ini（可用环境变量 TABEXPLORER_INI 指定）");
+        AppendMenuW(subFf, MF_STRING | MF_GRAYED, 0, L"没找到 TabExplorerC.ini");
+    } else {
+        TabMarksLoad(true);
+        const TabMarkRow* curM = TabMarkAt(tgt);
+        int curStatus = curM ? curM->status : -1;
+        int nst = (int)g_tabSt.size();
+        if (nst > IDM_MK_MAX) nst = IDM_MK_MAX;
+        AppendMenuW(subMk, MF_STRING, IDM_MK_NEW, L"新建标签…（写进 [status] 段）");
+        AppendMenuW(subMk, MF_SEPARATOR, 0, nullptr);
+        for (int i = 0; i < nst; i++) {
+            wchar_t lb[160];
+            swprintf(lb, 160, L"%ls %ls（id %d）", kTabPrefix[i % 8], g_tabSt[i].name.c_str(), g_tabSt[i].id);
+            AppendMenuW(subMk, MF_STRING | (curStatus == g_tabSt[i].id ? MF_CHECKED : 0),
+                        IDM_MK_BASE + i, lb);
+        }
+        AppendMenuW(subMk, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(subMk, MF_STRING | (curM ? 0 : MF_GRAYED), IDM_MK_CLEAR, L"清除标记");
+        // 筛选：只看文件夹 / 压缩包格子，图片页不受影响
+        AppendMenuW(subFf, MF_STRING | (g.markFilter == -2 ? MF_CHECKED : 0), IDM_MKF_ALL, L"全部显示（不筛选）");
+        AppendMenuW(subFf, MF_STRING | (g.markFilter == -1 ? MF_CHECKED : 0), IDM_MKF_NOMARK, L"只看没有标记的");
+        AppendMenuW(subFf, MF_SEPARATOR, 0, nullptr);
+        for (int i = 0; i < nst; i++) {
+            wchar_t lb[128];
+            swprintf(lb, 128, L"只看「%ls」", g_tabSt[i].name.c_str());
+            AppendMenuW(subFf, MF_STRING | (g.markFilter == g_tabSt[i].id ? MF_CHECKED : 0),
+                        IDM_MKF_BASE + i, lb);
+        }
+    }
+    wchar_t t1[200];
+    if (!leaft.empty()) swprintf(t1, 200, L"标记「%ls」（写 TabExplorerC.ini）", leaft.c_str());
+    else wcscpy(t1, L"标记（写 TabExplorerC.ini）");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subMk, t1);
+    wchar_t t2[200];
+    swprintf(t2, 200, L"标签筛选（现在：%ls）", MarkFilterLabel().c_str());
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subFf, t2);
 }
 
 // ---------------------------------------------------------------- 三栏一开，撑到旁边那扇窗口的边界
@@ -8553,6 +8707,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (id >= IDM_ZP_BASE && id < IDM_ZP_BASE + 12) { SetZoomPct(kZPresets[id - IDM_ZP_BASE]); return 0; }
+        // 标记：套上 [status] 段里第 i 个状态的 id，写回 [marks]
+        if (id >= IDM_MK_BASE && id < IDM_MK_BASE + IDM_MK_MAX) {
+            TabMarksLoad(true);
+            int i = id - IDM_MK_BASE;
+            if (i >= 0 && i < (int)g_tabSt.size()) {
+                std::wstring tgt = MarkTargetPath();
+                if (!tgt.empty()) {
+                    TabMarkWrite(tgt, -1, g_tabSt[(size_t)i].id);
+                    DiagCrumb(L"标记 " + tgt + L" = " + g_tabSt[(size_t)i].name);
+                }
+            }
+            RefreshCurrent();
+            return 0;
+        }
+        // 标签筛选
+        if (id >= IDM_MKF_BASE && id < IDM_MKF_BASE + IDM_MK_MAX) {
+            TabMarksLoad(true);
+            int i = id - IDM_MKF_BASE;
+            if (i >= 0 && i < (int)g_tabSt.size()) {
+                g.markFilter = g_tabSt[(size_t)i].id;
+                RefreshCurrent();
+                SaveConfig();
+            }
+            return 0;
+        }
         switch (id) {
         case IDM_OPEN_DIR: OpenFolderDlg(); return 0;
         case IDM_OPEN_FILE: OpenFileDlg(); return 0;
@@ -8571,6 +8750,37 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case IDM_3PANE: ToggleViewMode(); return 0;
+        case IDM_MK_CLEAR: {
+            std::wstring tgt = MarkTargetPath();
+            if (!tgt.empty()) {
+                TabMarkErase(tgt);
+                DiagCrumb(L"清除标记 " + tgt);
+            }
+            RefreshCurrent();
+            return 0;
+        }
+        case IDM_MK_NEW: {
+            std::wstring name;
+            if (!PromptBox(hwnd, L"新建标签", L"标签名（写进 TabExplorerC.ini 的 [status] 段）：",
+                           L"新标签", name)) return 0;
+            if (name.empty()) return 0;
+            int nid = TabStatusAdd(name);
+            if (nid < 0) {
+                MessageBoxW(hwnd, L"写不进 TabExplorerC.ini：文件被占用或没有写权限。",
+                            L"新建标签", MB_OK | MB_ICONWARNING);
+                return 0;
+            }
+            DiagCrumb(L"新建标签 id=" + std::to_wstring(nid) + L" " + name);
+            RefreshCurrent();
+            return 0;
+        }
+        case IDM_MKF_ALL:
+        case IDM_MKF_NOMARK: {
+            g.markFilter = (id == IDM_MKF_ALL) ? -2 : -1;
+            RefreshCurrent();
+            SaveConfig();
+            return 0;
+        }
         case IDM_NEXT: { int t = TopPageIndex(); GotoPage(t + 1); return 0; }
         case IDM_PREV: { int t = TopPageIndex(); GotoPage(t > 0 ? t - 1 : 0); return 0; }
         case IDM_FULL: ToggleFullscreen(); return 0;
