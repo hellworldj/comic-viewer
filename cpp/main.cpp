@@ -4907,10 +4907,12 @@ static int TabStatusAdd(const std::wstring& name) {
     return nid;
 }
 
-// 右键「标记」的目标：优先缩略图里选中的那张图（单图模式），否则是当前这本（目录）
+// 右键「标记」的目标：标记只打在文件夹 / 压缩包上（不打单张图片）。
+// 在缩略图里对某个文件夹格子右键时，g.markOverride 先记下那个格子的路径，菜单命令据此写 ini。
+static std::wstring g_markOverride;
+
 static std::wstring MarkTargetPath() {
-    if (g.selIndex >= 0 && g.selIndex < (int)g.pages.size() && !g.pages[(size_t)g.selIndex].fsPath.empty())
-        return g.pages[(size_t)g.selIndex].fsPath;
+    if (!g_markOverride.empty()) return g_markOverride;
     return g.dir;
 }
 
@@ -6139,6 +6141,7 @@ enum {
     IDM_FITW, IDM_FITH, IDM_ZP_BASE, IDM_ZPT_MANUAL = IDM_ZP_BASE + 12,
     // 标记（写 TabExplorerC.ini）与标签筛选
     IDM_MK_CLEAR = 1200, IDM_MK_NEW, IDM_MKF_ALL, IDM_MKF_NOMARK,
+    IDM_EXTRA_OPEN,          // 1204：缩略图里右键文件夹 / 压缩包格子 → 打开它
     IDM_MK_BASE = 1240,      // +0..+19：按 [status] 段顺序套上状态 id
     IDM_MKF_BASE = 1280,     // +0..+19：同上，用来筛选
     IDM_MK_MAX = 20
@@ -6861,6 +6864,23 @@ static void AppendMarkMenus(HMENU m) {
     wchar_t t2[200];
     swprintf(t2, 200, L"标签筛选（现在：%ls）", MarkFilterLabel().c_str());
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subFf, t2);
+}
+
+// 缩略图里对文件夹 / 压缩包格子右键：这个格子的专属菜单（标记直接打在格子上，不打图片）
+static void ShowExtraMenu(HWND hwnd, int sx, int sy, int idx) {
+    if (idx < 0 || idx >= (int)g.extras.size()) return;
+    g_markOverride = g.extras[(size_t)idx].path;      // 菜单还开着的时候命令会用到它
+    HMENU m = CreatePopupMenu();
+    wchar_t lb[600];
+    swprintf(lb, 600, L"打开「%ls」", g.extras[(size_t)idx].name.c_str());
+    AppendMenuW(m, MF_STRING, IDM_EXTRA_OPEN, lb);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMarkMenus(m);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, IDM_FULLMENU, L"更多菜单…");
+    TrackPopupMenu(m, TPM_RIGHTBUTTON, sx, sy, 0, hwnd, nullptr);
+    DestroyMenu(m);
+    g_markOverride.clear();
 }
 
 // ---------------------------------------------------------------- 三栏一开，撑到旁边那扇窗口的边界
@@ -8603,7 +8623,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             int idx = ThumbHitTest(cp.x, cp.y);
             if (idx >= 0) {
                 int e = ExtraCount();
-                if (idx < e) { ShowMenu(hwnd); return 0; }   // 文件夹/压缩包格子上右键：出主菜单，别当成图片
+                if (idx < e) { ShowExtraMenu(hwnd, sp.x, sp.y, idx); return 0; }   // 文件夹/压缩包格子：出这个格子的标记菜单
                 g.selIndex = idx - e;
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
@@ -8750,6 +8770,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case IDM_3PANE: ToggleViewMode(); return 0;
+        case IDM_EXTRA_OPEN: {     // 缩略图里右键的那个文件夹 / 压缩包格子
+            for (size_t i = 0; i < g.extras.size(); i++)
+                if (g.extras[i].path == g_markOverride) { OpenGridExtra((int)i); break; }
+            return 0;
+        }
         case IDM_MK_CLEAR: {
             std::wstring tgt = MarkTargetPath();
             if (!tgt.empty()) {

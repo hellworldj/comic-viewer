@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 11
-#define APP_VER_PATCH 0
+#define APP_VER_PATCH 1
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.11.0"
-#define APP_VER_WSTR L"3.11.0"
+#define APP_VER_STR  "3.11.1"
+#define APP_VER_WSTR L"3.11.1"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
 #define APP_VER_DATE "2026-12-12"
 #define APP_VER_DATE_WSTR L"2026-12-12"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE "标签联动：读 TabExplorerC.ini 的 [status]/[marks]，右键可定义标签、按标签筛选文件夹格子"
-#define APP_VER_NOTE_WSTR L"标签联动：读 TabExplorerC.ini 的 [status]/[marks]，右键可定义标签、按标签筛选文件夹格子"
+#define APP_VER_NOTE "标签只打在文件夹/压缩包格子上：格子右键出专属菜单，图片不再被标记"
+#define APP_VER_NOTE_WSTR L"标签只打在文件夹/压缩包格子上：格子右键出专属菜单，图片不再被标记"
 
 #endif // VIEWER_VERSION_H
