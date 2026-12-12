@@ -5,7 +5,7 @@
 
 - 源码：[`main.cpp`](main.cpp)（Win32 + WIC 解码 + GDI 双缓冲 + miniz，约 4600 行）
 - 内置解压：[`third_party/`](third_party/)（miniz 2.2.0，只管 zip/cbz）
-- 成品：[`dist/连续看图C++.exe`](dist/连续看图C++.exe)（2.1 MB，静态 CRT，含内置 WebP 解码器）
+- 成品：[`../release/连续看图C++.exe`](../release/连续看图C++.exe)（v3.10.6，4.7 MB，静态 CRT，含内置 WebP 解码器）；本地构建产物在 `dist/`，不入库
 - 部署：`build.bat` 编完自动同步到同目录 `deploy.txt` 里写的路径（本机是 TabExplorer 的 `viewers\picture\` 看图分支，日常双击用的就是这份，exe + README 一起覆盖）；`deploy.txt` 只在本机，不入库
 
 ## 版本号（v3.10.6，2026-12-12）
@@ -19,8 +19,8 @@
 | `log.txt` 开头 | `[ver] v3.10.6 2026-12-12 修崩溃：关压缩包与后台抽条目互斥（miniz 同时被读和销毁导致 0xC0000005）`（`READER_LOG=1` 时） |
 | exe 属性 → 详细信息 | 文件版本 / 产品版本 = `3.10.6`（`resources.rc` 里 `#include "version.h"`，FILEVERSION 用同一组宏） |
 
-发版步骤：改 `version.h` → `build.bat` 重编 → 本表加一行 → 同步 `dist` 与归档副本。
-`version.h`、`main.cpp`、`build.bat` 在仓库里；`resources.rc` 与 `app.ico` 只在本地构建目录（图标不入库）。
+发版步骤：改 `version.h` → `build.bat` 重编 → 本表加一行 → 同步 `dist` 与归档副本 → 把 `dist\连续看图C++.exe` 覆盖到仓库 `release\连续看图C++.exe`、更新 `release\README.md` 的版本表（版本、大小、哈希）→ 一起提交推送。
+`version.h`、`main.cpp`、`build.bat` 在仓库里；`resources.rc` 与 `app.ico` 只在本地构建目录（图标不入库）。编译中间产物（`cpp/dist/`、`cpp/*.exe`）在 `.gitignore` 里，仓库只留 `release/` 这一份成品；`.gitattributes` 把 `*.exe`/`*.dll`/`*.a` 标成 binary。
 
 **版本记录**
 
