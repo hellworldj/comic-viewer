@@ -799,6 +799,7 @@ struct App {
     int orgSep;        // 归类分隔符位掩码：1=空格 2=下划线 4=竖线
     int orgKeep;       // 归组后子目录名：1=保留原名（作者 漫画名） 0=只留漫画名
     int pageGap;       // 页与页之间的间距（像素，0 = 紧贴）
+    int thumbGap;      // 缩略图格子之间的间距（像素，0 = 紧贴，格子更大更好点）
     int sortMode;      // 排序：0 名字升 1 名字降 2 修改时间升 3 修改时间降 4 按标记状态
     int markFilter;    // 标签筛选（只看文件夹/压缩包格子）：-2 不限  -1 只看未标记  >=0 只看该状态 id
     int viewMode;      // 0 单栏 1 三栏
@@ -903,7 +904,7 @@ struct App {
 
     App() : hwnd(nullptr), totalH(0), scroll(0), clientW(0), clientH(0), statusH(26),
             fontLevel(2), batch(10), autoExif(true), mode(0), fixedW(1400),
-            orgSep(7), orgKeep(1), pageGap(8),
+            orgSep(7), orgKeep(1), pageGap(8), thumbGap(6),
             viewMode(0), pane3Pct(0), hasRect1(false), hasRect3(false),
             treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
             dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbSb(0), dragThumbSbDy(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), layoutDirty(false), multiAnchor(-1),
@@ -1635,7 +1636,7 @@ static int AreaW() { return g.clientW - PaneLeftWidth(); }
 static int PageAreaH() { return g.clientH - g.statusH; }
 // 缩略图栏按网格排：单格有最小宽，栏拖得越宽列数越多
 static int ThumbPad() { return MulDiv(8, g.dpi, 96); }
-static int ThumbGapPx() { return MulDiv(6, g.dpi, 96); }
+static int ThumbGapPx() { return MulDiv(g.thumbGap, g.dpi, 96); }   // 缩略图格子间距，可在右键菜单里调（0 = 紧贴，好点）
 static int ThumbMinCellW() { return MulDiv(108, g.dpi, 96); }
 static int ThumbSbW() { return MulDiv(12, g.dpi, 96); }   // 缩略图栏右侧滚动条的宽度
 static int ThumbCols() {
@@ -5979,6 +5980,7 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", g.orgSep); WritePrivateProfileStringW(L"app", L"orgsep", b, f.c_str());
     swprintf(b, 64, L"%d", g.orgKeep); WritePrivateProfileStringW(L"app", L"orgkeep", b, f.c_str());
     swprintf(b, 64, L"%d", g.pageGap); WritePrivateProfileStringW(L"app", L"gap", b, f.c_str());
+    swprintf(b, 64, L"%d", g.thumbGap); WritePrivateProfileStringW(L"app", L"tgap", b, f.c_str());
     // 三栏宽度按工作区百分比（0 = 不用百分比）；单栏 / 三栏各自的窗口位置分开记，
     // 来回切模式各回各的位置，单栏永远贴着最右边，不被三栏的宽度带走
     swprintf(b, 64, L"%d", g.pane3Pct); WritePrivateProfileStringW(L"app", L"pane3pct", b, f.c_str());
@@ -6058,6 +6060,7 @@ static void LoadConfig() {
     g.orgSep = IniInt(L"app", L"orgsep", 7);      // 默认：空格 / 下划线 / 竖线 都识别
     g.orgKeep = IniInt(L"app", L"orgkeep", 1);    // 默认：组内保留原名「作者 漫画名」
     g.pageGap = IniInt(L"app", L"gap", 8);        // 页间距，0 = 图与图紧贴
+    g.thumbGap = IniInt(L"app", L"tgap", 6);      // 缩略图格子间距，0 = 紧贴
     g.sortMode = IniInt(L"app", L"sort", 0);      // 0 名字升 1 名字降 2 时间升 3 时间降 4 按标记状态
     if (g.sortMode < 0 || g.sortMode > 4) g.sortMode = 0;
     g.markFilter = IniInt(L"app", L"markfilter", -2);   // 标签筛选：-2 全部  -1 只看未标记  >=0 该状态 id
@@ -6071,6 +6074,8 @@ static void LoadConfig() {
     if (g.orgKeep != 0 && g.orgKeep != 1) g.orgKeep = 1;
     if (g.pageGap < 0) g.pageGap = 0;
     if (g.pageGap > 60) g.pageGap = 60;
+    if (g.thumbGap < 0) g.thumbGap = 0;
+    if (g.thumbGap > 64) g.thumbGap = 64;
     if (g.mode < 0 || g.mode > 3) g.mode = 0;
     if (g.viewMode != 0 && g.viewMode != 1) g.viewMode = 0;
     if (g.batch != 5 && g.batch != 10 && g.batch != 20) g.batch = 10;
@@ -6128,6 +6133,8 @@ enum {
     IDM_ROT_L, IDM_ROT_R, IDM_ROT_RESET, IDM_REFRESH, IDM_CONT, IDM_ZOOM_RESET,
     IDM_ROT_ALL0, IDM_FULLMENU, IDM_ORGANIZE, IDM_ORGSET,
     IDM_GAP0, IDM_GAP4, IDM_GAP8, IDM_GAP16, IDM_GAP24,
+    IDM_TGAP_BASE,           // +0 紧贴  +1 窄  +2 标准  +3 宽，另有 +9 手动输入
+    IDM_TGAP_MANUAL = IDM_TGAP_BASE + 9,
     IDM_SORT_NAME_ASC, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC, IDM_SORT_MARK,
     IDM_UNIW, IDM_FULL, IDM_SLIDE, IDM_SLIDE2, IDM_SLIDE3, IDM_SLIDE5, IDM_SLIDE8,
     IDM_ACTUAL, IDM_MAGNI, IDM_RENAME0, IDM_RENAME1, IDM_CONV_JPG, IDM_CONV_PNG,
@@ -6691,7 +6698,20 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(subG, MF_STRING | (g.pageGap == 8 ? MF_CHECKED : 0), IDM_GAP8, L"标准（8 像素）");
     AppendMenuW(subG, MF_STRING | (g.pageGap == 16 ? MF_CHECKED : 0), IDM_GAP16, L"大（16 像素）");
     AppendMenuW(subG, MF_STRING | (g.pageGap == 24 ? MF_CHECKED : 0), IDM_GAP24, L"很大（24 像素）");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)subG, L"图间距");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subG, L"图间距（正图上下）");
+
+    HMENU subTG = CreatePopupMenu();
+    AppendMenuW(subTG, MF_STRING | (g.thumbGap == 0 ? MF_CHECKED : 0), IDM_TGAP_BASE + 0, L"紧贴（0，最好点）");
+    AppendMenuW(subTG, MF_STRING | (g.thumbGap == 2 ? MF_CHECKED : 0), IDM_TGAP_BASE + 1, L"很窄（2）");
+    AppendMenuW(subTG, MF_STRING | (g.thumbGap == 6 ? MF_CHECKED : 0), IDM_TGAP_BASE + 2, L"标准（6）");
+    AppendMenuW(subTG, MF_STRING | (g.thumbGap == 12 ? MF_CHECKED : 0), IDM_TGAP_BASE + 3, L"宽（12）");
+    AppendMenuW(subTG, MF_SEPARATOR, 0, nullptr);
+    {
+        wchar_t lb[80];
+        swprintf(lb, 80, L"手动输入像素…（现在 %d）", g.thumbGap);
+        AppendMenuW(subTG, MF_STRING, IDM_TGAP_MANUAL, lb);
+    }
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)subTG, L"缩略图间距");
 
     HMENU subS = CreatePopupMenu();
     AppendMenuW(subS, MF_STRING | (g.sortMode == 0 ? MF_CHECKED : 0), IDM_SORT_NAME_ASC, L"名字升序（1→9、A→Z）");
@@ -8971,6 +8991,35 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 g.pageGap = np;
                 DropDecoded();          // 带宽变了要重排重解码
                 RelayoutAndRedraw();
+                SaveConfig();
+            }
+            return 0;
+        }
+        case IDM_TGAP_BASE + 0:
+        case IDM_TGAP_BASE + 1:
+        case IDM_TGAP_BASE + 2:
+        case IDM_TGAP_BASE + 3: {
+            int np = (id == IDM_TGAP_BASE + 0) ? 0 : (id == IDM_TGAP_BASE + 1) ? 2
+                     : (id == IDM_TGAP_BASE + 2) ? 6 : 12;
+            if (np != g.thumbGap) {
+                g.thumbGap = np;
+                SyncThumbs();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                SaveConfig();
+            }
+            return 0;
+        }
+        case IDM_TGAP_MANUAL: {
+            std::wstring v;
+            if (!PromptBox(hwnd, L"缩略图间距", L"输入 0 ~ 64（像素；0 = 格子紧贴，最好点）",
+                           std::to_wstring(g.thumbGap), v)) return 0;
+            int np = _wtoi(v.c_str());
+            if (np < 0) np = 0;
+            if (np > 64) np = 64;
+            if (np != g.thumbGap) {
+                g.thumbGap = np;
+                SyncThumbs();
+                InvalidateRect(hwnd, nullptr, FALSE);
                 SaveConfig();
             }
             return 0;
