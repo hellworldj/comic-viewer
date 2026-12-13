@@ -3632,46 +3632,72 @@ struct OffScan {
 };
 static OffScan g_off;
 
-static void OffScanThreadProc(std::wstring dir, int targetW) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+// 单张：探方向 → 算缓存键 → 没命中就解码入库
+static void OffScanOne(const std::wstring& full) {
+    Page p;
+    MakePage(DirNameOf(full), FileNameOf(full), L"", p);
+    p.name = FileNameOf(full);
+    int w = 0, h = 0, o = 1;
+    {
+        Com<IWICBitmapDecoder> dec;
+        if (!WicOpenFile(p.fsPath, 0, dec, w, h, o)) { g_off.bad++; return; }
+    }
+    // natW/natH 存文件头原始像素（3.11.3 之后的约定），ThumbTargetW 自己按 autoExif 摆正
+    p.natW = w;
+    p.natH = h;
+    p.orientation = o;
+    p.rot = 0;
+    int tw = ThumbTargetW(p);
+    int orient = g_off.exif ? o : 1;
+    wchar_t b[32];
+    swprintf(b, 32, L"|%d|%d", 0, tw);
+    std::wstring key = p.fsPath + L"|" + p.sizeText + b + (g_off.exif ? L"|e" : L"|n") +
+                       std::to_wstring(orient);
+    Dib hit;
+    bool have = ThumbLoad(HashOf(key), hit);     // 库里已经有就跳过，不重算
+    hit.Free();                                  // Dib 没有析构，必须自己还 GDI 位图
+    if (!have) {
+        Dib d;
+        if (!DecodePage(p, tw, orient, -1, d)) g_off.bad++;
+        else ThumbSave(HashOf(key), d);
+        d.Free();
+    }
+}
+
+// 深度优先：一个目录的图先缩完，再钻进它的子目录。边数边缩，
+// 所以总张数是慢慢涨上来的（状态条显示“已完成 / 已发现+”），不等人先统计一遍。
+static void OffScanDir(const std::wstring& dir, int depth) {
+    if (g_off.stop || g.quit || depth > 8) return;
     std::vector<std::wstring> names;
     ListImageNames(dir, names);
-    g_off.total = (int)names.size();
-    LogL(L"离线慢扫描 开始 [" + dir + L"] 共 " + std::to_wstring(names.size()) + L" 张 targetW=" +
-         std::to_wstring(targetW) + L" exif=" + std::to_wstring(g_off.exif ? 1 : 0));
     for (size_t k = 0; k < names.size(); k++) {
-        if (g_off.stop || g.quit) break;
-        Page p;
-        MakePage(dir, names[k], L"", p);
-        p.name = names[k];
-        int w = 0, h = 0, o = 1;
-        {
-            Com<IWICBitmapDecoder> dec;
-            if (!WicOpenFile(p.fsPath, 0, dec, w, h, o)) { g_off.bad++; g_off.done++; continue; }
-        }
-        // natW/natH 存文件头原始像素（3.11.3 之后的约定），ThumbTargetW 自己按 autoExif 摆正
-        p.natW = w;
-        p.natH = h;
-        p.orientation = o;
-        p.rot = 0;
-        int tw = targetW > 0 ? targetW : ThumbTargetW(p);
-        int orient = g_off.exif ? o : 1;
-        wchar_t b[32];
-        swprintf(b, 32, L"|%d|%d", 0, tw);
-        std::wstring key = p.fsPath + L"|" + p.sizeText + b + (g_off.exif ? L"|e" : L"|n") +
-                           std::to_wstring(orient);
-        Dib hit;
-        bool have = ThumbLoad(HashOf(key), hit);     // 库里已经有就跳过，不重算
-        hit.Free();                                  // Dib 没有析构，必须自己还 GDI 位图
-        if (!have) {
-            Dib d;
-            if (!DecodePage(p, tw, orient, -1, d)) g_off.bad++;
-            else ThumbSave(HashOf(key), d);
-            d.Free();
-        }
+        if (g_off.stop || g.quit) return;
+        g_off.total++;
+        OffScanOne(Join(dir, names[k].c_str()));
         g_off.done++;
         if ((g_off.done % 20) == 0 && g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)0, 0);
     }
+    // 再往下钻子目录（跳过隐藏目录，跟界面里“显示隐藏”设置一致）
+    WIN32_FIND_DATAW fd;
+    std::wstring pat = Join(dir, L"*");
+    HANDLE hf = FindFirstFileW(pat.c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == 0 ||
+            (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+        if (!g.showHidden && (fd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN)) continue;
+        std::wstring sub = Join(dir, fd.cFileName);
+        OffScanDir(sub, depth + 1);
+    } while (FindNextFileW(hf, &fd) && !g_off.stop && !g.quit);
+    FindClose(hf);
+}
+
+static void OffScanThreadProc(std::wstring dir, int targetW) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    LogL(L"离线慢扫描 开始(含子目录) [" + dir + L"] targetW=" +
+         std::to_wstring(targetW) + L" exif=" + std::to_wstring(g_off.exif ? 1 : 0));
+    OffScanDir(dir, 0);
     g_off.running = false;
     LogL(L"离线慢扫描 结束 成功=" + std::to_wstring(g_off.done.load()) + L" 失败=" +
          std::to_wstring(g_off.bad.load()) + L" 共 " + std::to_wstring(g_off.total.load()));
@@ -8945,24 +8971,28 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.stHint = L"离线慢扫描结束：成功 " + std::to_wstring(g_off.done.load()) +
                        L" 张，失败 " + std::to_wstring(g_off.bad.load()) + L" 张（右键菜单可查看结果）";
             InvalidateRect(hwnd, nullptr, FALSE);
-            if (!g_off.dir.empty() && !g_off.stop.load() && !g_off.notified && g_off.total.load() > 0) {
+            if (!g_off.dir.empty() && !g_off.stop.load() && !g_off.notified) {
                 g_off.notified = true;
                 wchar_t m[1200];
-                swprintf(m, 1200, L"指定文件夹慢扫描完成。\n\n目录：%ls\n成功：%d 张\n失败：%d 张",
-                         g_off.dir.c_str(), g_off.done.load(), g_off.bad.load());
+                if (g_off.total.load() == 0)
+                    swprintf(m, 1200, L"这个目录（含子目录）里没有找到可缩的图片。\n\n目录：%ls",
+                             g_off.dir.c_str());
+                else
+                    swprintf(m, 1200, L"指定文件夹慢扫描完成（含子目录）。\n\n目录：%ls\n成功：%d 张\n失败：%d 张",
+                             g_off.dir.c_str(), g_off.done.load(), g_off.bad.load());
                 MessageBoxW(hwnd, m, L"指定文件夹慢扫描", MB_OK | MB_ICONINFORMATION);
             }
             return 0;
         }
         wchar_t b[512];
         int tot = g_off.total.load();
-        swprintf(b, 512, L"离线缩略图 %d / %d%s · %ls", g_off.done.load(),
-                 tot > 0 ? tot : g_off.done.load(), tot > 0 ? L"" : L"+", g_off.dir.c_str());
+        swprintf(b, 512, L"离线缩略图 已完成 %d · 已发现 %d 张 · %ls", g_off.done.load(), tot,
+                 g_off.dir.c_str());
         SetWindowTextW(hwnd, b);
         // 贴在 TabExplorer 里当子窗口用时，外层窗口标题是它自己的，看不到我们的标题栏，
         // 所以进度同时写底部状态条——那是本窗口自己画的，一定看得见。
-        g.stHint = std::wstring(L"离线慢扫描 ") + std::to_wstring(g_off.done.load()) + L" / " +
-                   std::to_wstring(tot > 0 ? tot : g_off.done.load()) + (tot > 0 ? L"" : L"+");
+        g.stHint = std::wstring(L"离线慢扫描 已完成 ") + std::to_wstring(g_off.done.load()) +
+                   L" · 已发现 " + std::to_wstring(tot) + L" 张（含子目录）";
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }

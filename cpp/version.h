@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 11
-#define APP_VER_PATCH 6
+#define APP_VER_PATCH 7
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.11.6"
-#define APP_VER_WSTR L"3.11.6"
+#define APP_VER_STR  "3.11.7"
+#define APP_VER_WSTR L"3.11.7"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
 #define APP_VER_DATE "2026-12-13"
 #define APP_VER_DATE_WSTR L"2026-12-13"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE "指定文件夹慢扫描可见化：进度同时写窗口标题和底部状态条（嵌在 TabExplorer 里也看得见），完成弹结果框（成功/失败张数与目录），新增「查看结果…」菜单项"
-#define APP_VER_NOTE_WSTR L"指定文件夹慢扫描可见化：进度同时写窗口标题和底部状态条（嵌在 TabExplorer 里也看得见），完成弹结果框（成功/失败张数与目录），新增「查看结果…」菜单项"
+#define APP_VER_NOTE "指定文件夹慢扫描改为递归：连子目录一起缩（选漫画总目录也能整本扫），进度按「已完成 · 已发现」实时增长"
+#define APP_VER_NOTE_WSTR L"指定文件夹慢扫描改为递归：连子目录一起缩（选漫画总目录也能整本扫），进度按「已完成 · 已发现」实时增长"
 
 #endif // VIEWER_VERSION_H
