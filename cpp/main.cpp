@@ -805,6 +805,9 @@ struct App {
     int thumbGap;      // 缩略图格子之间的间距（像素，0 = 紧贴，格子更大更好点）
     int sortMode;      // 排序：0 名字升 1 名字降 2 修改时间升 3 修改时间降 4 按标记状态
     int markFilter;    // 标签筛选（只看文件夹/压缩包格子）：-2 不限  -1 只看未标记  >=0 只看该状态 id
+    bool slowScan;     // 后台慢扫描：闲着的时候把整个目录的缩略图慢慢补出来
+    int scanIdx;       // 慢扫描走到第几页（每次目录切换或手动重扫归零）
+    int scanQueued;    // 本轮慢扫描已经投出去的张数（只用来出诊断日志）
     int viewMode;      // 0 单栏 1 三栏
     int pane3Pct;      // 三栏窗口宽度占工作区的百分比（0 = 不按百分比，用记忆位置或自动撑开）
     RECT rect1, rect3; // 单栏 / 三栏各自的窗口位置，来回切换时各归各的
@@ -912,7 +915,7 @@ struct App {
             treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
             dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbSb(0), dragThumbSbDy(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), layoutDirty(false), multiAnchor(-1),
             treeScroll(0), thumbScroll(0), treeScrollX(0), treeContentW(0), treeCWdirty(true),
-            dragTreeSb(0), dragTreeSbDy(0), dragTreeHSb(0), dragTreeHSbDx(0),
+            dragTreeSb(0), dragTreeSbDy(0), dragTreeHSb(0), dragTreeHSbDx(0), slowScan(true), scanIdx(0), scanQueued(0),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
             stHint(L"滚轮连续看图 · 双击切三栏 · 右键出菜单 · 拖图片/压缩包进来直接打开"),
@@ -3536,6 +3539,82 @@ static int QueueThumbJobs(int maxCount) {
     return queued;
 }
 
+// 后台慢扫描：正常使用时 Timer 6 每秒铺 20 张，但只铺当前页 ±100 张。
+// 「慢扫描」是另一路：整套目录从第 0 页走到最后一页，一次只投 1 张、
+// 队列里还有别的活就整拍跳过，专门用来在没人动的时候把那本厚目录慢慢缩完。
+// 缩完的会进 thumbdb2.dat 缓存，下次打开同一本就是秒出。
+static int ScanMissingCount() {
+    int miss = 0;
+    for (size_t i = 0; i < g.pages.size(); i++) {
+        const Page& p = g.pages[i];
+        if (p.thumb.hbm || p.thumbFailed) continue;
+        if (p.natW <= 0 && p.natH <= 0) continue;     // 还没探出方向：这一趟先不算
+        miss++;
+    }
+    return miss;
+}
+
+static void SlowScanTick() {
+    if (!g.hwnd) { return; }
+    if (!g.slowScan || g.pages.empty()) { KillTimer(g.hwnd, 16); return; }
+    std::unique_lock<std::mutex> lk(g.m);
+    if (!g.q.empty()) return;                          // 队列里有正事（正图/可见缩略图）就让路
+    // 顶部这页还没解出来：说明人正在看，先不抢解码线程
+    int top = g.visPageFirst;
+    if (top >= 0 && top < (int)g.pages.size()) {
+        Page& tp = g.pages[(size_t)top];
+        int want = tp.dispW < 16 ? 16 : tp.dispW;
+        if (!tp.failed && !PageReady(tp, want)) return;
+    }
+    if ((int)g.pendThumb.size() != (int)g.pages.size())
+        g.pendThumb.assign(g.pages.size(), 0);
+    long long used = 0;
+    for (size_t i = 0; i < g.pages.size(); i++) used += g.pages[i].thumb.Bytes();
+    if (used > 200LL * 1000 * 1000) { KillTimer(g.hwnd, 16); return; }   // 内存到顶就收工
+    int n = (int)g.pages.size();
+    if (g.scanIdx < 0 || g.scanIdx >= n) g.scanIdx = 0;
+    int scanned = 0, queued = 0;
+    while (scanned < n && queued < 1) {
+        int i = g.scanIdx;
+        g.scanIdx = (g.scanIdx + 1) % n;
+        scanned++;
+        Page& p = g.pages[(size_t)i];
+        if (p.thumb.hbm || p.thumbFailed) continue;
+        if (p.natW <= 0 && p.natH <= 0) continue;      // 方向还没探出来，下一轮再说
+        if (g.pendThumb[(size_t)i]) continue;
+        g.pendThumb[(size_t)i] = 2;
+        Job jb = { i, 1, ThumbTargetW(p), g.gen, -1 };
+        g.q.push_back(jb);
+        queued++;
+    }
+    if (queued) {
+        g.scanQueued++;
+        if (g.scanQueued % 100 == 0)
+            LogL(L"慢扫描 已投 " + std::to_wstring(g.scanQueued) + L" 张，剩 " +
+                 std::to_wstring(ScanMissingCount()) + L" 张未缩");
+        g.cv.notify_all();
+        return;
+    }
+    // 整趟走完一张都没投：目录还在长（页表没到头）就留着表继续扫新出来的页，
+    // 真扫完了才停表；只是方向没探出来的话也留着表等探测。
+    if (ScanMissingCount() == 0) {
+        if (!g.feedDone) { g.scanIdx = 0; return; }
+        LogL(L"慢扫描完成 已投 " + std::to_wstring(g.scanQueued) + L" 张");
+        KillTimer(g.hwnd, 16);
+    }
+}
+
+// 打开另一本 / 换目录 / 手动点「重新扫描」：游标归零，表开起来
+static void StartSlowScan() {
+    g.scanIdx = 0;
+    g.scanQueued = 0;
+    LogL(L"慢扫描 启动 on=" + std::to_wstring(g.slowScan ? 1 : 0) + L" pages=" +
+         std::to_wstring(g.pages.size()) + L" hwnd=" + std::to_wstring((long long)(size_t)g.hwnd));
+    if (!g.hwnd) return;
+    if (g.slowScan && !g.pages.empty()) SetTimer(g.hwnd, 16, 300, nullptr);
+    else KillTimer(g.hwnd, 16);
+}
+
 // 每秒一拍：先让缩略图栏多长出 20 格（页表跟着目录走），再缩 20 张
 static void ThumbFeedTick() {
     if (!g.hwnd || !g.viewMode || g.pages.empty()) return;
@@ -3886,6 +3965,8 @@ static void RevealTreePath(const std::wstring& path) {
 }
 
 static void AfterLoad(const std::wstring* jumpToName) {
+    LogL(L"AfterLoad dir=[" + g.dir + L"] pages=" + std::to_wstring(g.pages.size()) +
+         L" feedDone=" + std::to_wstring(g.feedDone ? 1 : 0));
     StartSizeProbe();
     g.selIndex = -1;
     MultiClear();          // 换目录 / 刷新后旧的选中不再有意义
@@ -3899,6 +3980,7 @@ static void AfterLoad(const std::wstring* jumpToName) {
     SyncVisible();
     SyncThumbs();
     KickThumbs();
+    StartSlowScan();          // 换了一本：慢扫描游标归零，表按开关决定开不开
     if (jumpToName) {
         for (size_t i = 0; i < g.pages.size(); i++) {
             if (_wcsicmp(g.pages[i].name.c_str(), jumpToName->c_str()) == 0 ||
@@ -6020,6 +6102,7 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", g.orgKeep); WritePrivateProfileStringW(L"app", L"orgkeep", b, f.c_str());
     swprintf(b, 64, L"%d", g.pageGap); WritePrivateProfileStringW(L"app", L"gap", b, f.c_str());
     swprintf(b, 64, L"%d", g.thumbGap); WritePrivateProfileStringW(L"app", L"tgap", b, f.c_str());
+    swprintf(b, 64, L"%d", g.slowScan ? 1 : 0); WritePrivateProfileStringW(L"app", L"slowscan", b, f.c_str());
     // 三栏宽度按工作区百分比（0 = 不用百分比）；单栏 / 三栏各自的窗口位置分开记，
     // 来回切模式各回各的位置，单栏永远贴着最右边，不被三栏的宽度带走
     swprintf(b, 64, L"%d", g.pane3Pct); WritePrivateProfileStringW(L"app", L"pane3pct", b, f.c_str());
@@ -6100,6 +6183,7 @@ static void LoadConfig() {
     g.orgKeep = IniInt(L"app", L"orgkeep", 1);    // 默认：组内保留原名「作者 漫画名」
     g.pageGap = IniInt(L"app", L"gap", 8);        // 页间距，0 = 图与图紧贴
     g.thumbGap = IniInt(L"app", L"tgap", 6);      // 缩略图格子间距，0 = 紧贴
+    g.slowScan = IniInt(L"app", L"slowscan", 1) != 0;   // 后台慢扫描缩略图（闲时把整本慢慢缩完）
     g.sortMode = IniInt(L"app", L"sort", 0);      // 0 名字升 1 名字降 2 时间升 3 时间降 4 按标记状态
     if (g.sortMode < 0 || g.sortMode > 4) g.sortMode = 0;
     g.markFilter = IniInt(L"app", L"markfilter", -2);   // 标签筛选：-2 全部  -1 只看未标记  >=0 该状态 id
@@ -6174,6 +6258,7 @@ enum {
     IDM_GAP0, IDM_GAP4, IDM_GAP8, IDM_GAP16, IDM_GAP24,
     IDM_TGAP_BASE,           // +0 紧贴  +1 窄  +2 标准  +3 宽，另有 +9 手动输入
     IDM_TGAP_MANUAL = IDM_TGAP_BASE + 9,
+    IDM_SLOWSCAN, IDM_SLOWSCAN_NOW,
     IDM_SORT_NAME_ASC, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC, IDM_SORT_MARK,
     IDM_UNIW, IDM_FULL, IDM_SLIDE, IDM_SLIDE2, IDM_SLIDE3, IDM_SLIDE5, IDM_SLIDE8,
     IDM_ACTUAL, IDM_MAGNI, IDM_RENAME0, IDM_RENAME1, IDM_CONV_JPG, IDM_CONV_PNG,
@@ -6751,6 +6836,9 @@ static void ShowMenu(HWND hwnd) {
         AppendMenuW(subTG, MF_STRING, IDM_TGAP_MANUAL, lb);
     }
     AppendMenuW(m, MF_POPUP, (UINT_PTR)subTG, L"缩略图间距");
+    AppendMenuW(m, MF_STRING | (g.slowScan ? MF_CHECKED : 0), IDM_SLOWSCAN,
+                L"后台慢扫描缩略图（闲着时把整本缩完）");
+    AppendMenuW(m, MF_STRING, IDM_SLOWSCAN_NOW, L"立即从头慢扫描本目录");
 
     HMENU subS = CreatePopupMenu();
     AppendMenuW(subS, MF_STRING | (g.sortMode == 0 ? MF_CHECKED : 0), IDM_SORT_NAME_ASC, L"名字升序（1→9、A→Z）");
@@ -8136,6 +8224,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ThumbFeedTick();
             return 0;
         }
+        if (wp == 16) {         // 后台慢扫描：闲着的时候一次 1 张，慢慢把整本缩完
+            SlowScanTick();
+            return 0;
+        }
         if (wp == 14) {         // TabExplorerC 的标记表改了：立刻跟着刷新
             ULONGLONG before = g_tabStamp;
             TabMarksLoad(true);
@@ -9032,6 +9124,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 RelayoutAndRedraw();
                 SaveConfig();
             }
+            return 0;
+        }
+        case IDM_SLOWSCAN: {
+            g.slowScan = !g.slowScan;
+            if (g.slowScan) StartSlowScan(); else { KillTimer(hwnd, 16); g.stInfo = L"慢扫描已关"; }
+            SaveConfig();
+            UpdateStatusText();
+            return 0;
+        }
+        case IDM_SLOWSCAN_NOW: {
+            g.slowScan = true;
+            StartSlowScan();
+            SaveConfig();
             return 0;
         }
         case IDM_TGAP_BASE + 0:
