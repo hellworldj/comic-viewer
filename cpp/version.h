@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 11
-#define APP_VER_PATCH 4
+#define APP_VER_PATCH 5
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.11.4"
-#define APP_VER_WSTR L"3.11.4"
+#define APP_VER_STR  "3.11.5"
+#define APP_VER_WSTR L"3.11.5"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
 #define APP_VER_DATE "2026-12-13"
 #define APP_VER_DATE_WSTR L"2026-12-13"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE "新增后台慢扫描缩略图：闲置时整个目录从第一页到最后一页慢慢补缩略图，一次一张、有正事就让路，缩完入库缓存"
-#define APP_VER_NOTE_WSTR L"新增后台慢扫描缩略图：闲置时整个目录从第一页到最后一页慢慢补缩略图，一次一张、有正事就让路，缩完入库缓存"
+#define APP_VER_NOTE "慢扫描支持指定文件夹：右键选「指定文件夹慢扫描…」挑一个目录，独立线程提前把它的缩略图缩好入库，不影响当前浏览；另有停止项"
+#define APP_VER_NOTE_WSTR L"慢扫描支持指定文件夹：右键选「指定文件夹慢扫描…」挑一个目录，独立线程提前把它的缩略图缩好入库，不影响当前浏览；另有停止项"
 
 #endif // VIEWER_VERSION_H

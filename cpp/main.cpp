@@ -3615,6 +3615,110 @@ static void StartSlowScan() {
     else KillTimer(g.hwnd, 16);
 }
 
+// ---------------------------------------------------------------- 指定文件夹离线慢扫描
+// 跟上面那套「跟着当前目录走」的慢扫描不是一回事：这里挑一个目录，开一条独立线程
+// 从头到尾把缩略图算好写进 thumbdb2 缓存，完全不动当前正在看的 pages。
+// 缓存键跟界面线程 worker 里那套逐字对齐（路径 + 大小文本 + |rot|targetW + |e/|n + 方向），
+// 否则算出来的缩略图进库也命中不了。只支持普通文件夹，压缩包里的图不在这个范围内。
+struct OffScan {
+    std::thread th;
+    std::atomic<bool> running, stop;
+    std::atomic<int> done, bad, total;
+    int targetW;
+    bool exif;
+    std::wstring dir, titleSave;
+    OffScan() : running(false), stop(false), targetW(0), exif(true) { done = 0; bad = 0; total = 0; }
+};
+static OffScan g_off;
+
+static void OffScanThreadProc(std::wstring dir, int targetW) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::vector<std::wstring> names;
+    ListImageNames(dir, names);
+    g_off.total = (int)names.size();
+    LogL(L"离线慢扫描 开始 [" + dir + L"] 共 " + std::to_wstring(names.size()) + L" 张 targetW=" +
+         std::to_wstring(targetW) + L" exif=" + std::to_wstring(g_off.exif ? 1 : 0));
+    for (size_t k = 0; k < names.size(); k++) {
+        if (g_off.stop || g.quit) break;
+        Page p;
+        MakePage(dir, names[k], L"", p);
+        p.name = names[k];
+        int w = 0, h = 0, o = 1;
+        {
+            Com<IWICBitmapDecoder> dec;
+            if (!WicOpenFile(p.fsPath, 0, dec, w, h, o)) { g_off.bad++; g_off.done++; continue; }
+        }
+        // natW/natH 存文件头原始像素（3.11.3 之后的约定），ThumbTargetW 自己按 autoExif 摆正
+        p.natW = w;
+        p.natH = h;
+        p.orientation = o;
+        p.rot = 0;
+        int tw = targetW > 0 ? targetW : ThumbTargetW(p);
+        int orient = g_off.exif ? o : 1;
+        wchar_t b[32];
+        swprintf(b, 32, L"|%d|%d", 0, tw);
+        std::wstring key = p.fsPath + L"|" + p.sizeText + b + (g_off.exif ? L"|e" : L"|n") +
+                           std::to_wstring(orient);
+        Dib hit;
+        bool have = ThumbLoad(HashOf(key), hit);     // 库里已经有就跳过，不重算
+        hit.Free();                                  // Dib 没有析构，必须自己还 GDI 位图
+        if (!have) {
+            Dib d;
+            if (!DecodePage(p, tw, orient, -1, d)) g_off.bad++;
+            else ThumbSave(HashOf(key), d);
+            d.Free();
+        }
+        g_off.done++;
+        if ((g_off.done % 20) == 0 && g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)0, 0);
+    }
+    g_off.running = false;
+    LogL(L"离线慢扫描 结束 成功=" + std::to_wstring(g_off.done.load()) + L" 失败=" +
+         std::to_wstring(g_off.bad.load()) + L" 共 " + std::to_wstring(g_off.total.load()));
+    if (g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)1, 0);
+    CoUninitialize();
+}
+
+static void StartOffScan(const std::wstring& dir) {
+    if (g_off.th.joinable()) g_off.th.join();
+    g_off.stop = false;
+    g_off.done = 0;
+    g_off.bad = 0;
+    g_off.total = 0;
+    g_off.dir = dir;
+    g_off.exif = g.autoExif;
+    g_off.targetW = 0;                                // 0 = 每张按自己的宽高比现算
+    if (g.hwnd) {
+        wchar_t t[512];
+        GetWindowTextW(g.hwnd, t, 512);
+        g_off.titleSave = t;
+    }
+    g_off.running = true;
+    g_off.th = std::thread(OffScanThreadProc, dir, 0);
+}
+
+static void StopOffScan() {
+    g_off.stop = true;
+    if (g_off.th.joinable()) g_off.th.join();
+    g_off.running = false;
+    if (g.hwnd) UpdateStatusText();
+}
+
+// 文件夹选择框：用系统自带的浏览对话框（主线程已经 CoInitialize，BIF_NEWDIALOGSTYLE 能用）
+static bool PickFolderDlg(HWND owner, std::wstring& out) {
+    BROWSEINFOW bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.hwndOwner = owner;
+    bi.lpszTitle = L"选一个文件夹：把它的缩略图提前缩好（不影响当前正在看的）";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+    LPITEMIDLIST idl = SHBrowseForFolderW(&bi);
+    if (!idl) return false;
+    wchar_t buf[MAX_PATH * 2] = {0};
+    bool ok = SHGetPathFromIDListW(idl, buf) != FALSE;
+    CoTaskMemFree(idl);
+    if (ok) out = buf;
+    return ok;
+}
+
 // 每秒一拍：先让缩略图栏多长出 20 格（页表跟着目录走），再缩 20 张
 static void ThumbFeedTick() {
     if (!g.hwnd || !g.viewMode || g.pages.empty()) return;
@@ -6259,6 +6363,7 @@ enum {
     IDM_TGAP_BASE,           // +0 紧贴  +1 窄  +2 标准  +3 宽，另有 +9 手动输入
     IDM_TGAP_MANUAL = IDM_TGAP_BASE + 9,
     IDM_SLOWSCAN, IDM_SLOWSCAN_NOW,
+    IDM_OFFSCAN_PICK, IDM_OFFSCAN_STOP,
     IDM_SORT_NAME_ASC, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC, IDM_SORT_MARK,
     IDM_UNIW, IDM_FULL, IDM_SLIDE, IDM_SLIDE2, IDM_SLIDE3, IDM_SLIDE5, IDM_SLIDE8,
     IDM_ACTUAL, IDM_MAGNI, IDM_RENAME0, IDM_RENAME1, IDM_CONV_JPG, IDM_CONV_PNG,
@@ -6839,6 +6944,9 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_STRING | (g.slowScan ? MF_CHECKED : 0), IDM_SLOWSCAN,
                 L"后台慢扫描缩略图（闲着时把整本缩完）");
     AppendMenuW(m, MF_STRING, IDM_SLOWSCAN_NOW, L"立即从头慢扫描本目录");
+    AppendMenuW(m, MF_STRING, IDM_OFFSCAN_PICK, L"指定文件夹慢扫描…（提前缩别人的缩略图）");
+    AppendMenuW(m, MF_STRING | (g_off.running ? 0 : MF_GRAYED), IDM_OFFSCAN_STOP,
+                L"停止指定文件夹慢扫描");
 
     HMENU subS = CreatePopupMenu();
     AppendMenuW(subS, MF_STRING | (g.sortMode == 0 ? MF_CHECKED : 0), IDM_SORT_NAME_ASC, L"名字升序（1→9、A→Z）");
@@ -8821,6 +8929,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SyncThumbs();
         return 0;
 
+    case WM_APP + 7: {       // 指定文件夹离线慢扫描：0 = 进度（刷标题栏），1 = 收尾
+        if ((int)wp == 1) {
+            if (!g_off.titleSave.empty()) SetWindowTextW(hwnd, g_off.titleSave.c_str());
+            g_off.titleSave.clear();
+            g.stHint = L"离线慢扫描结束：成功 " + std::to_wstring(g_off.done.load()) +
+                       L" 张，失败 " + std::to_wstring(g_off.bad.load()) + L" 张";
+            UpdateStatusText();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        wchar_t b[512];
+        int tot = g_off.total.load();
+        swprintf(b, 512, L"离线缩略图 %d / %d%s · %ls", g_off.done.load(),
+                 tot > 0 ? tot : g_off.done.load(), tot > 0 ? L"" : L"+", g_off.dir.c_str());
+        SetWindowTextW(hwnd, b);
+        return 0;
+    }
+
     case WM_APP + 2:
         InvalidateRect(hwnd, nullptr, FALSE);
         SyncThumbs();
@@ -9126,6 +9252,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
+        case IDM_OFFSCAN_PICK: {
+            if (g_off.running) {
+                MessageBoxW(hwnd, L"上一个文件夹还在扫，先点「停止指定文件夹慢扫描」再选下一个。",
+                            L"指定文件夹慢扫描", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            std::wstring dir;
+            if (!PickFolderDlg(hwnd, dir)) return 0;
+            StartOffScan(dir);
+            return 0;
+        }
+        case IDM_OFFSCAN_STOP: {
+            StopOffScan();
+            return 0;
+        }
         case IDM_SLOWSCAN: {
             g.slowScan = !g.slowScan;
             if (g.slowScan) StartSlowScan(); else { KillTimer(hwnd, 16); g.stInfo = L"慢扫描已关"; }
@@ -9220,6 +9361,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY: {
         SaveConfig();
+        g_off.stop = true;
+        if (g_off.th.joinable()) g_off.th.join();
         {
             std::unique_lock<std::mutex> lk(g.m);
             g.quit = true;
@@ -9378,6 +9521,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         g.rootDir = startAt;
     }
     if (argv) LocalFree(argv);
+
+    {
+        // 自动化/批量预热入口：ini 里写 [app] offscan=<目录>，启动后先把那个目录的缩略图缩好，
+        // 读完立刻删键，免得下次开又重扫一遍。菜单里的「指定文件夹慢扫描…」走的是同一套。
+        wchar_t of[MAX_PATH * 2] = {0};
+        GetPrivateProfileStringW(L"app", L"offscan", L"", of, MAX_PATH * 2, IniPath().c_str());
+        if (of[0] && GetFileAttributesW(of) != INVALID_FILE_ATTRIBUTES) {
+            WritePrivateProfileStringW(L"app", L"offscan", nullptr, IniPath().c_str());
+            StartOffScan(of);
+        }
+    }
 
     // 崩溃/卡顿诊断：异常处理 + 界面心跳看门狗（日志都写在 exe 目录）
     AddVectoredExceptionHandler(1, DiagVeh);
