@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 11
-#define APP_VER_PATCH 2
+#define APP_VER_PATCH 3
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.11.2"
-#define APP_VER_WSTR L"3.11.2"
+#define APP_VER_STR  "3.11.3"
+#define APP_VER_WSTR L"3.11.3"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
-#define APP_VER_DATE "2026-12-12"
-#define APP_VER_DATE_WSTR L"2026-12-12"
+#define APP_VER_DATE "2026-12-13"
+#define APP_VER_DATE_WSTR L"2026-12-13"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE "缩略图间距可调：右键「缩略图间距」0~64 像素或手动输入，0 = 格子紧贴更好点"
-#define APP_VER_NOTE_WSTR L"缩略图间距可调：右键「缩略图间距」0~64 像素或手动输入，0 = 格子紧贴更好点"
+#define APP_VER_NOTE "修 EXIF 与显示不一致：版面宽高、缩略图、正图统一按同一方向算；EXIF 关闭时不再被拉长，开启时缩略图不再躺倒"
+#define APP_VER_NOTE_WSTR L"修 EXIF 与显示不一致：版面宽高、缩略图、正图统一按同一方向算；EXIF 关闭时不再被拉长，开启时缩略图不再躺倒"
 
 #endif // VIEWER_VERSION_H

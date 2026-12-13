@@ -693,10 +693,13 @@ struct Page {
     Dib thumb;
     bool thumbFailed;
     int probePend;          // 尺寸探测已投到后台，等结果回来
+    int thumbOrient;        // 这张缩略图是按哪个 EXIF 方向解出来的（0 = 还没有缩略图）
     Page() : zipIdx(-1), zipArc(-1), srcIdx(0), frameIdx(0), rot(0), natW(0), natH(0),
              orientation(1), failed(false), dispW(0), dispH(0), y(0), decW(0), decH(0), decodedW(0),
-             bandCount(0), bandDispH(0), bandsDone(0), thumbFailed(false), probePend(0) {}
+             bandCount(0), bandDispH(0), bandsDone(0), thumbFailed(false), probePend(0), thumbOrient(0) {}
 
+    // natW/natH 存的是文件头里的原始像素（没按 EXIF 摆正）。
+    // 显示宽高要比「rot 手动旋转 + autoExif 自动摆正」一起算，逻辑在 DspW/DspH（见下）
     int effW() const { return (rot & 1) ? natH : natW; }
     int effH() const { return (rot & 1) ? natW : natH; }
 };
@@ -921,6 +924,15 @@ struct App {
 };
 
 static App g;
+
+// 一页「显示时」的宽高：手动旋转（rot）和 EXIF 自动摆正（autoExif，只对方向 5~8 生效）
+// 各决定一次是否把宽高对调。排版、缩略图、状态栏都必须走这两个函数，
+// 否则要么版面按竖的算而像素是横的（预览被拉长），要么缩略图与正图方向不一致。
+static bool ExifSwaps(const Page& p) {
+    return g.autoExif && p.orientation >= 5 && p.orientation <= 8;
+}
+static int DspW(const Page& p) { return ((p.rot & 1) != 0) != ExifSwaps(p) ? p.natH : p.natW; }
+static int DspH(const Page& p) { return ((p.rot & 1) != 0) != ExifSwaps(p) ? p.natW : p.natH; }
 
 // 左树「定位文件夹」小面板：Ctrl+F 打开，边打边在当前目录的子树里找
 static bool g_findOn = false;
@@ -1517,10 +1529,22 @@ static void WorkerLoop() {
                 if (job.gen == g.gen && job.idx >= 0 && job.idx < (int)g.pages.size()) {
                     Page& pg = g.pages[job.idx];
                     pg.probePend = 0;
+                    bool orientChanged = (cp.orientation != pg.orientation) || (pg.natW <= 0 && cp.natW > 0);
                     if (ok && cp.natW > 0 && cp.natH > 0) {
                         pg.natW = cp.natW; pg.natH = cp.natH; pg.orientation = cp.orientation;
                     } else if (pg.natW <= 0 && pg.natH <= 0) {
                         pg.natW = 400; pg.natH = 600;    // 探不出来就按 4:3 占位，别留 0 把版面撑坏
+                    }
+                    // 方向刚探出来 / 变了：之前按默认方向解出来的大图与缩略图都作废，重解一遍
+                    if (orientChanged && ok && cp.orientation >= 5) {
+                        pg.dib.Free();
+                        for (size_t b = 0; b < pg.bands.size(); b++) pg.bands[b].Free();
+                        pg.bands.clear(); pg.bandReady.clear(); pg.bandPend.clear();
+                        pg.bandCount = 0;
+                        pg.decodedW = 0; pg.decW = 0; pg.decH = 0;
+                        pg.thumb.Free(); pg.thumbOrient = 0; pg.thumbFailed = false;
+                        if (job.idx < (int)g.pendPage.size()) g.pendPage[(size_t)job.idx] = 0;
+                        if (job.idx < (int)g.pendThumb.size()) g.pendThumb[(size_t)job.idx] = 0;
                     }
                 }
             }
@@ -1551,7 +1575,8 @@ static void WorkerLoop() {
                 std::lock_guard<std::mutex> zl(g.zipM);   // 取包路径也在这把锁下，防止和 CloseAllZips 撞车
                 cacheKey = (pg.zipIdx >= 0 && pg.zipArc >= 0 && pg.zipArc < (int)g.zips.size()
                             ? g.zips[pg.zipArc]->path + L"#" + pg.name
-                            : pg.fsPath) + L"|" + pg.sizeText + b + (g.autoExif ? L"|e" : L"|n");
+                            : pg.fsPath) + L"|" + pg.sizeText + b + (g.autoExif ? L"|e" : L"|n")
+                            + std::to_wstring(src.orientation);   // 方向也进键：e1 和 e6 不是同一张缩略图
             }
         }
 
@@ -1613,6 +1638,7 @@ static void WorkerLoop() {
                 } else {
                     pg.thumb.Free();
                     pg.thumb = d;
+                    pg.thumbOrient = src.orientation;
                     pg.thumbFailed = !ok;
                     if (job.idx < (int)g.pendThumb.size()) g.pendThumb[job.idx] = 0;
                     PostMessageW(g.hwnd, WM_APP + 2, (WPARAM)job.idx, 0);
@@ -1689,7 +1715,7 @@ static int ThumbTargetW(const Page& p) {
     int base = ThumbImgW();
     int imgH = ThumbImgH();
     if (p.natW > 0 && p.natH > 0 && imgH > 0) {
-        double k = (double)p.natW / (double)p.natH;      // 宽高比
+        double k = (double)DspW(p) / (double)(DspH(p) > 0 ? DspH(p) : 1);      // 宽高比（按显示方向算）
         if (k > 2.5) {                                    // 宽扁图：给足高度
             int need = (int)((double)imgH * k);
             if (need > base) base = need;
@@ -1751,7 +1777,7 @@ static void LayoutPages() {
     if (g.mode == 3) {
         // 统一宽度：先找已探测页里最窄的那张，全部照它显示（大图缩、窄图不放大）
         for (size_t i = 0; i < g.pages.size(); i++) {
-            int w = g.pages[i].effW();
+            int w = DspW(g.pages[i]);
             if (w < 64) continue;      // 几十像素宽的（多半是探测异常或图里的细边）不参与定基准
             if (uniform == 0 || w < uniform) uniform = w;
         }
@@ -1770,8 +1796,8 @@ static void LayoutPages() {
     int prevEw = 0, prevEh = 0;
     for (size_t i = 0; i < g.pages.size(); i++) {
         Page& p = g.pages[i];
-        int ew = p.effW();
-        int eh = p.effH();
+        int ew = DspW(p);
+        int eh = DspH(p);
         // 尺寸探测出错（宽或高为 0，或者宽只有十几像素却高得离谱）时不要硬算：
         // 那样这一页会变成一条贯穿整屏的细线，还把它后面的页挤开。按视口宽 4:3 占位。
         if (ew <= 0 || eh <= 0 || (ew < 32 && eh > 8 * ew)) {
@@ -1818,9 +1844,10 @@ static void LayoutPages() {
         int dh = (int)(eh * k);
         if (dh < 16) dh = 16;
         if (i == 0) {
-            wchar_t lb[160];
-            swprintf(lb, 160, L"layout mode=%d ew=%d eh=%d dw=%d dh=%d areaW=%d areaH=%d",
-                     g.mode, ew, eh, dw, dh, areaW, PageAreaH());
+            wchar_t lb[220];
+            swprintf(lb, 220, L"layout mode=%d ew=%d eh=%d dw=%d dh=%d areaW=%d areaH=%d nat=%dx%d orient=%d exif=%d",
+                     g.mode, ew, eh, dw, dh, areaW, PageAreaH(),
+                     p.natW, p.natH, p.orientation, g.autoExif ? 1 : 0);
             LogL(lb);
         }
         p.dispW = dw; p.dispH = dh; p.y = y;
@@ -1998,6 +2025,9 @@ static void SyncVisible() {
         int want = p.dispW < 16 ? 16 : p.dispW;
         if (PageReady(p, want)) continue;
         if (p.failed) continue;
+        // 尺寸/EXIF 方向还没探出来就先别解大图：这时表里 orientation 还是 1，
+        // 解出来是躺倒的，版面却按摆正后的宽高算，图就被拉长（尺寸探测排在队列最前面，等的这一下很短）
+        if (g.autoExif && p.natW <= 0 && p.natH <= 0 && !p.probePend) continue;
         if (g.pendPage[i]) continue;
         bool force = (int)i == firstVis;      // 当前顶部这一页不看预算，必须读出来
         if (p.bandCount > 0) {
@@ -2044,6 +2074,12 @@ static void SyncThumbs() {
         g.pendThumb.assign(g.pages.size(), 0);
     for (int i = first; i < last; i++) {
         Page& p = g.pages[i];
+        // 尺寸还没探出方向前先别解：这时表里 orientation 还是默认 1，
+        // 解出来是躺倒的图，之后还要重解一遍（缓存键也会带着错的 e1）
+        if (p.natW <= 0 && p.natH <= 0) continue;
+        int wantOrient = g.autoExif ? p.orientation : 1;
+        bool stale = p.thumb.hbm && p.thumbOrient != wantOrient;   // 方向变了（EXIF 探测刚回来 / 开关切换）
+        if (stale) { p.thumb.Free(); p.thumbFailed = false; }
         if (p.thumb.hbm || p.thumbFailed) continue;
         if (g.pendThumb[i]) continue;
         g.pendThumb[i] = 2;
@@ -3277,6 +3313,7 @@ static bool SizeCacheApply(Page& p) {
     long long v = it->second;
     int w = (int)(v & 0xFFFF), h = (int)((v >> 16) & 0xFFFF), o = (int)((v >> 32) & 0xF);
     if (w <= 0 || h <= 0) return false;
+    if (o >= 5 && o <= 8) { int t = w; w = h; h = t; }   // 缓存里存的是摆正后的尺寸，取回来还原成文件头原始尺寸
     p.natW = w; p.natH = h; p.orientation = o > 0 ? o : 1;
     return true;
 }
@@ -3284,8 +3321,10 @@ static bool SizeCacheApply(Page& p) {
 static void SizeCacheStore(const Page& p) {
     if (p.fsPath.empty() || p.sizeText.empty()) return;
     if (p.natW <= 0 || p.natH <= 0 || p.failed) return;
-    int w = p.natW > 0xFFFF ? 0xFFFF : p.natW;
-    int h = p.natH > 0xFFFF ? 0xFFFF : p.natH;
+    int w = p.natW, h = p.natH;
+    if (p.orientation >= 5 && p.orientation <= 8) { int t = w; w = h; h = t; }   // 缓存统一存摆正后的尺寸
+    if (w > 0xFFFF) w = 0xFFFF;
+    if (h > 0xFFFF) h = 0xFFFF;
     long long v = (long long)w | ((long long)h << 16) | ((long long)(p.orientation & 0xF) << 32);
     std::wstring k = SizeKeyOf(p);
     std::unique_lock<std::mutex> lk(g_szcM);
@@ -3355,7 +3394,7 @@ static bool ProbeOneRaw(Page& p, int& frames) {
         p.natW = 400; p.natH = 600; p.failed = true;
         return false;
     }
-    if (o >= 5 && o <= 8) { int t = w; w = h; h = t; }
+    // natW/natH 存文件头里的原始像素；是否按 EXIF 对调由 DspW/DspH 显示时再算
     p.natW = w; p.natH = h; p.orientation = o;
     SizeCacheStore(p);
     return true;
@@ -5013,7 +5052,7 @@ static void UpdateStatusText() {
             if (TabMarkForPage(p, &mk, &mkc)) { g.stMark = mk; g.stMarkCol = mkc; }
         }
         wchar_t b[220];
-        swprintf(b, 220, L"%dx%d   %ls   %ls", p.effW(), p.effH(), p.sizeText.c_str(), p.fmt.c_str());
+        swprintf(b, 220, L"%dx%d   %ls   %ls", DspW(p), DspH(p), p.sizeText.c_str(), p.fmt.c_str());
         g.stInfo = b;
         if (g.totalImgs > (int)g.pages.size())
             swprintf(b, 220, L"第 %d/%d%ls 页（共 %d 张）", idx + 1, (int)g.pages.size(),
@@ -5031,7 +5070,7 @@ static void UpdateStatusText() {
         if (g.mode == 1) swprintf(b, 220, L"宽 %dpx", p.dispW);
         else if (g.mode == 3) swprintf(b, 220, L"统一宽 %dpx", p.dispW);
         else {
-            int ew = p.effW() > 0 ? p.effW() : 1;
+            int ew = DspW(p) > 0 ? DspW(p) : 1;
             int zoom = (int)(p.dispW * 100.0 / ew + 0.5);
             swprintf(b, 220, L"%d%%", zoom);
         }
@@ -5676,7 +5715,7 @@ static void PaintThumbs(HDC dc, int x0, int y0, int w, int h) {
                 int cx2 = 0, cy2 = 0, dw2 = dw, dh2 = dh;
                 if (fit == 1) {
                     // 保持原图比例：小图不放大，按原图像素显示；大图照比例缩小
-                    int nw = p.natW, nh = p.natH;
+                    int nw = DspW(p), nh = DspH(p);
                     if (nw <= 0 || nh <= 0) { nw = th->w; nh = th->h; }
                     double s = (double)nw / (double)(nh > 0 ? nh : 1);
                     if ((double)nw <= (double)imgW && (double)nh <= (double)imgH) {
@@ -9047,7 +9086,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 std::unique_lock<std::mutex> lk(g.m);
                 for (size_t i = 0; i < g.pages.size(); i++) {
                     g.pages[i].dib.Free(); g.pages[i].decodedW = 0;
-                    g.pages[i].thumb.Free(); g.pages[i].thumbFailed = false;
+                    g.pages[i].thumb.Free(); g.pages[i].thumbFailed = false; g.pages[i].thumbOrient = 0;
                 }
             }
             ProbeRange(g.pages);
