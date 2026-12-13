@@ -3627,7 +3627,8 @@ struct OffScan {
     int targetW;
     bool exif;
     std::wstring dir, titleSave;
-    OffScan() : running(false), stop(false), targetW(0), exif(true) { done = 0; bad = 0; total = 0; }
+    bool notified;       // 完成提示弹过没有（避免同一轮重复弹）
+    OffScan() : running(false), stop(false), notified(false), targetW(0), exif(true) { done = 0; bad = 0; total = 0; }
 };
 static OffScan g_off;
 
@@ -3681,6 +3682,7 @@ static void OffScanThreadProc(std::wstring dir, int targetW) {
 static void StartOffScan(const std::wstring& dir) {
     if (g_off.th.joinable()) g_off.th.join();
     g_off.stop = false;
+    g_off.notified = false;
     g_off.done = 0;
     g_off.bad = 0;
     g_off.total = 0;
@@ -6363,7 +6365,7 @@ enum {
     IDM_TGAP_BASE,           // +0 紧贴  +1 窄  +2 标准  +3 宽，另有 +9 手动输入
     IDM_TGAP_MANUAL = IDM_TGAP_BASE + 9,
     IDM_SLOWSCAN, IDM_SLOWSCAN_NOW,
-    IDM_OFFSCAN_PICK, IDM_OFFSCAN_STOP,
+    IDM_OFFSCAN_PICK, IDM_OFFSCAN_STOP, IDM_OFFSCAN_INFO,
     IDM_SORT_NAME_ASC, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC, IDM_SORT_MARK,
     IDM_UNIW, IDM_FULL, IDM_SLIDE, IDM_SLIDE2, IDM_SLIDE3, IDM_SLIDE5, IDM_SLIDE8,
     IDM_ACTUAL, IDM_MAGNI, IDM_RENAME0, IDM_RENAME1, IDM_CONV_JPG, IDM_CONV_PNG,
@@ -6947,6 +6949,13 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_STRING, IDM_OFFSCAN_PICK, L"指定文件夹慢扫描…（提前缩别人的缩略图）");
     AppendMenuW(m, MF_STRING | (g_off.running ? 0 : MF_GRAYED), IDM_OFFSCAN_STOP,
                 L"停止指定文件夹慢扫描");
+    {
+        wchar_t ib[256];
+        if (g_off.dir.empty()) swprintf(ib, 256, L"指定文件夹慢扫描：查看结果…");
+        else swprintf(ib, 256, L"指定文件夹慢扫描结果…（%d/%d%s）", g_off.done.load(),
+                      g_off.total.load(), g_off.bad.load() > 0 ? L"，有失败" : L"");
+        AppendMenuW(m, MF_STRING, IDM_OFFSCAN_INFO, ib);
+    }
 
     HMENU subS = CreatePopupMenu();
     AppendMenuW(subS, MF_STRING | (g.sortMode == 0 ? MF_CHECKED : 0), IDM_SORT_NAME_ASC, L"名字升序（1→9、A→Z）");
@@ -8929,14 +8938,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SyncThumbs();
         return 0;
 
-    case WM_APP + 7: {       // 指定文件夹离线慢扫描：0 = 进度（刷标题栏），1 = 收尾
+    case WM_APP + 7: {       // 指定文件夹离线慢扫描：0 = 进度（标题栏 + 底部状态条），1 = 收尾
         if ((int)wp == 1) {
             if (!g_off.titleSave.empty()) SetWindowTextW(hwnd, g_off.titleSave.c_str());
             g_off.titleSave.clear();
             g.stHint = L"离线慢扫描结束：成功 " + std::to_wstring(g_off.done.load()) +
-                       L" 张，失败 " + std::to_wstring(g_off.bad.load()) + L" 张";
-            UpdateStatusText();
+                       L" 张，失败 " + std::to_wstring(g_off.bad.load()) + L" 张（右键菜单可查看结果）";
             InvalidateRect(hwnd, nullptr, FALSE);
+            if (!g_off.dir.empty() && !g_off.stop.load() && !g_off.notified && g_off.total.load() > 0) {
+                g_off.notified = true;
+                wchar_t m[1200];
+                swprintf(m, 1200, L"指定文件夹慢扫描完成。\n\n目录：%ls\n成功：%d 张\n失败：%d 张",
+                         g_off.dir.c_str(), g_off.done.load(), g_off.bad.load());
+                MessageBoxW(hwnd, m, L"指定文件夹慢扫描", MB_OK | MB_ICONINFORMATION);
+            }
             return 0;
         }
         wchar_t b[512];
@@ -8944,6 +8959,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         swprintf(b, 512, L"离线缩略图 %d / %d%s · %ls", g_off.done.load(),
                  tot > 0 ? tot : g_off.done.load(), tot > 0 ? L"" : L"+", g_off.dir.c_str());
         SetWindowTextW(hwnd, b);
+        // 贴在 TabExplorer 里当子窗口用时，外层窗口标题是它自己的，看不到我们的标题栏，
+        // 所以进度同时写底部状态条——那是本窗口自己画的，一定看得见。
+        g.stHint = std::wstring(L"离线慢扫描 ") + std::to_wstring(g_off.done.load()) + L" / " +
+                   std::to_wstring(tot > 0 ? tot : g_off.done.load()) + (tot > 0 ? L"" : L"+");
+        InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
     }
 
@@ -9265,6 +9285,20 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case IDM_OFFSCAN_STOP: {
             StopOffScan();
+            return 0;
+        }
+        case IDM_OFFSCAN_INFO: {
+            wchar_t b[1200];
+            if (g_off.dir.empty()) {
+                swprintf(b, 1200, L"还没有指定过文件夹。\n\n右键 →「指定文件夹慢扫描…」挑一个目录，"
+                                  L"程序会把它的缩略图提前缩好写进缓存，下次打开那一本就不用等。");
+            } else {
+                swprintf(b, 1200,
+                         L"目录：%ls\n\n已处理：%d / %d 张\n失败：%d 张\n状态：%ls",
+                         g_off.dir.c_str(), g_off.done.load(), g_off.total.load(), g_off.bad.load(),
+                         g_off.running ? L"正在扫（可点「停止」打断）" : L"已完成/已停止");
+            }
+            MessageBoxW(hwnd, b, L"指定文件夹慢扫描", MB_OK | MB_ICONINFORMATION);
             return 0;
         }
         case IDM_SLOWSCAN: {
