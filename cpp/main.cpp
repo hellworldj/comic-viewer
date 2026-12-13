@@ -806,6 +806,7 @@ struct App {
     int sortMode;      // 排序：0 名字升 1 名字降 2 修改时间升 3 修改时间降 4 按标记状态
     int markFilter;    // 标签筛选（只看文件夹/压缩包格子）：-2 不限  -1 只看未标记  >=0 只看该状态 id
     bool slowScan;     // 后台慢扫描：闲着的时候把整个目录的缩略图慢慢补出来
+    int offScanMs;     // 指定文件夹慢扫描的节奏：每缩完一张歇多少毫秒（0 = 全速不歇）
     int scanIdx;       // 慢扫描走到第几页（每次目录切换或手动重扫归零）
     int scanQueued;    // 本轮慢扫描已经投出去的张数（只用来出诊断日志）
     int viewMode;      // 0 单栏 1 三栏
@@ -915,7 +916,7 @@ struct App {
             treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
             dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbSb(0), dragThumbSbDy(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), layoutDirty(false), multiAnchor(-1),
             treeScroll(0), thumbScroll(0), treeScrollX(0), treeContentW(0), treeCWdirty(true),
-            dragTreeSb(0), dragTreeSbDy(0), dragTreeHSb(0), dragTreeHSbDx(0), slowScan(true), scanIdx(0), scanQueued(0),
+            dragTreeSb(0), dragTreeSbDy(0), dragTreeHSb(0), dragTreeHSbDx(0), slowScan(true), scanIdx(0), scanQueued(0), offScanMs(300),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
             stHint(L"滚轮连续看图 · 双击切三栏 · 右键出菜单 · 拖图片/压缩包进来直接打开"),
@@ -3664,6 +3665,15 @@ static void OffScanOne(const std::wstring& full) {
     }
 }
 
+// 慢扫描的“歇一拍”：按 50ms 切片睡，中间随时能被停止键打断
+static void OffScanSleep(int ms) {
+    while (ms > 0 && !g_off.stop && !g.quit) {
+        int k = ms > 50 ? 50 : ms;
+        Sleep((DWORD)k);
+        ms -= k;
+    }
+}
+
 // 深度优先：一个目录的图先缩完，再钻进它的子目录。边数边缩，
 // 所以总张数是慢慢涨上来的（状态条显示“已完成 / 已发现+”），不等人先统计一遍。
 static void OffScanDir(const std::wstring& dir, int depth) {
@@ -3676,6 +3686,12 @@ static void OffScanDir(const std::wstring& dir, int depth) {
         OffScanOne(Join(dir, names[k].c_str()));
         g_off.done++;
         if ((g_off.done % 20) == 0 && g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)0, 0);
+        // 节奏档：每张之间歇 g.offScanMs。这就是“慢”所在——全速时同一批活几秒干完，
+        // 慢速时它退到后台，你翻页看大图基本感觉不到它在抢解码线程和磁盘。
+        if (g.offScanMs > 0) {
+            OffScanSleep(g.offScanMs);
+            if (g_off.done % 20 == 0 && g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)0, 0);
+        }
     }
     // 再往下钻子目录（跳过隐藏目录，跟界面里“显示隐藏”设置一致）
     WIN32_FIND_DATAW fd;
@@ -3696,7 +3712,8 @@ static void OffScanDir(const std::wstring& dir, int depth) {
 static void OffScanThreadProc(std::wstring dir, int targetW) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     LogL(L"离线慢扫描 开始(含子目录) [" + dir + L"] targetW=" +
-         std::to_wstring(targetW) + L" exif=" + std::to_wstring(g_off.exif ? 1 : 0));
+         std::to_wstring(targetW) + L" exif=" + std::to_wstring(g_off.exif ? 1 : 0) +
+         L" 节拍=" + std::to_wstring(g.offScanMs) + L"ms");
     OffScanDir(dir, 0);
     g_off.running = false;
     LogL(L"离线慢扫描 结束 成功=" + std::to_wstring(g_off.done.load()) + L" 失败=" +
@@ -6235,6 +6252,7 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", g.pageGap); WritePrivateProfileStringW(L"app", L"gap", b, f.c_str());
     swprintf(b, 64, L"%d", g.thumbGap); WritePrivateProfileStringW(L"app", L"tgap", b, f.c_str());
     swprintf(b, 64, L"%d", g.slowScan ? 1 : 0); WritePrivateProfileStringW(L"app", L"slowscan", b, f.c_str());
+    swprintf(b, 64, L"%d", g.offScanMs); WritePrivateProfileStringW(L"app", L"offscanms", b, f.c_str());
     // 三栏宽度按工作区百分比（0 = 不用百分比）；单栏 / 三栏各自的窗口位置分开记，
     // 来回切模式各回各的位置，单栏永远贴着最右边，不被三栏的宽度带走
     swprintf(b, 64, L"%d", g.pane3Pct); WritePrivateProfileStringW(L"app", L"pane3pct", b, f.c_str());
@@ -6316,6 +6334,9 @@ static void LoadConfig() {
     g.pageGap = IniInt(L"app", L"gap", 8);        // 页间距，0 = 图与图紧贴
     g.thumbGap = IniInt(L"app", L"tgap", 6);      // 缩略图格子间距，0 = 紧贴
     g.slowScan = IniInt(L"app", L"slowscan", 1) != 0;   // 后台慢扫描缩略图（闲时把整本慢慢缩完）
+    g.offScanMs = IniInt(L"app", L"offscanms", 300);     // 指定文件夹慢扫描：每张之间歇多少毫秒
+    if (g.offScanMs < 0) g.offScanMs = 0;
+    if (g.offScanMs > 3000) g.offScanMs = 3000;
     g.sortMode = IniInt(L"app", L"sort", 0);      // 0 名字升 1 名字降 2 时间升 3 时间降 4 按标记状态
     if (g.sortMode < 0 || g.sortMode > 4) g.sortMode = 0;
     g.markFilter = IniInt(L"app", L"markfilter", -2);   // 标签筛选：-2 全部  -1 只看未标记  >=0 该状态 id
@@ -6392,7 +6413,8 @@ enum {
     IDM_TGAP_MANUAL = IDM_TGAP_BASE + 9,
     IDM_SLOWSCAN, IDM_SLOWSCAN_NOW,
     IDM_OFFSCAN_PICK, IDM_OFFSCAN_STOP, IDM_OFFSCAN_INFO,
-    IDM_SORT_NAME_ASC, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC, IDM_SORT_MARK,
+    IDM_OFFSCAN_RATE_BASE = 1500,   // +0 很慢(800ms) +1 标准(300ms) +2 快(120ms) +3 全速(0)
+    IDM_SORT_NAME_ASC = 1520, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC, IDM_SORT_MARK,
     IDM_UNIW, IDM_FULL, IDM_SLIDE, IDM_SLIDE2, IDM_SLIDE3, IDM_SLIDE5, IDM_SLIDE8,
     IDM_ACTUAL, IDM_MAGNI, IDM_RENAME0, IDM_RENAME1, IDM_CONV_JPG, IDM_CONV_PNG,
     IDM_MAGZ15, IDM_MAGZ20, IDM_MAGZ30, IDM_MAGZ40, IDM_MAGZ60, IDM_HIDDEN,
@@ -6975,6 +6997,21 @@ static void ShowMenu(HWND hwnd) {
     AppendMenuW(m, MF_STRING, IDM_OFFSCAN_PICK, L"指定文件夹慢扫描…（提前缩别人的缩略图）");
     AppendMenuW(m, MF_STRING | (g_off.running ? 0 : MF_GRAYED), IDM_OFFSCAN_STOP,
                 L"停止指定文件夹慢扫描");
+    {
+        // 指定文件夹慢扫描的速度档：缩完一张歇多久。默认 300ms（约每秒 3 张），
+        // 选「很慢」800ms 相当于边扫边给你留出看图的 CPU/磁盘。
+        HMENU sr = CreatePopupMenu();
+        struct { const wchar_t* t; int ms; } rts[4] = {
+            { L"很慢（每张歇 800ms，约 1 秒 1 张）", 800 },
+            { L"标准（每张歇 300ms，约 1 秒 3 张）", 300 },
+            { L"快（每张歇 120ms）", 120 },
+            { L"全速（不歇，赶时间）", 0 },
+        };
+        for (int k = 0; k < 4; k++)
+            AppendMenuW(sr, MF_STRING | (g.offScanMs == rts[k].ms ? MF_CHECKED : 0),
+                        IDM_OFFSCAN_RATE_BASE + k, rts[k].t);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)sr, L"指定文件夹扫描速度");
+    }
     {
         wchar_t ib[256];
         if (g_off.dir.empty()) swprintf(ib, 256, L"指定文件夹慢扫描：查看结果…");
@@ -9317,9 +9354,24 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             StopOffScan();
             return 0;
         }
+        case IDM_OFFSCAN_RATE_BASE + 0:
+        case IDM_OFFSCAN_RATE_BASE + 1:
+        case IDM_OFFSCAN_RATE_BASE + 2:
+        case IDM_OFFSCAN_RATE_BASE + 3: {
+            int msTab[4] = { 800, 300, 120, 0 };
+            int k = id - IDM_OFFSCAN_RATE_BASE;
+            if (k < 0 || k > 3) k = 1;
+            g.offScanMs = msTab[k];
+            SaveConfig();
+            wchar_t b[200];
+            if (g.offScanMs == 0) swprintf(b, 200, L"指定文件夹扫描速度：全速");
+            else swprintf(b, 200, L"指定文件夹扫描速度：每张歇 %d ms", g.offScanMs);
+            g.stHint = b;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
         case IDM_OFFSCAN_INFO: {
-            wchar_t b[1200];
-            if (g_off.dir.empty()) {
+            wchar_t b[1200];            if (g_off.dir.empty()) {
                 swprintf(b, 1200, L"还没有指定过文件夹。\n\n右键 →「指定文件夹慢扫描…」挑一个目录，"
                                   L"程序会把它的缩略图提前缩好写进缓存，下次打开那一本就不用等。");
             } else {
