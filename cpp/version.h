@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 11
-#define APP_VER_PATCH 10
+#define APP_VER_PATCH 11
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.11.10"
-#define APP_VER_WSTR L"3.11.10"
+#define APP_VER_STR  "3.11.11"
+#define APP_VER_WSTR L"3.11.11"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
-#define APP_VER_DATE "2026-12-15"
-#define APP_VER_DATE_WSTR L"2026-12-15"
+#define APP_VER_DATE "2026-12-16"
+#define APP_VER_DATE_WSTR L"2026-12-16"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE L"缩略图缓存命中改为批量直装：一拍最多挂 40 张已有的，不再按 300ms 一张傻走，整本早已缩完的目录几秒就铺满；没缓存的才按慢节奏一张张缩"
+#define APP_VER_NOTE L"递归慢扫描真正可续：进度按起始目录记在 offscanprog.ini（每 20 张+停止+退出时落盘），重开从上次做完的那张往后扫，前面的一张都不再打开；菜单合并成「递归慢扫描当前文件夹」+「跟随文件夹：点哪个文件夹就扫哪个」，去掉冗余的「立即从头」"
 #define APP_VER_NOTE_WSTR APP_VER_NOTE
 
 #endif // VIEWER_VERSION_H
