@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 11
-#define APP_VER_PATCH 11
+#define APP_VER_PATCH 12
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.11.11"
-#define APP_VER_WSTR L"3.11.11"
+#define APP_VER_STR  "3.11.12"
+#define APP_VER_WSTR L"3.11.12"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
-#define APP_VER_DATE "2026-12-16"
-#define APP_VER_DATE_WSTR L"2026-12-16"
+#define APP_VER_DATE "2026-12-17"
+#define APP_VER_DATE_WSTR L"2026-12-17"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE L"递归慢扫描真正可续：进度按起始目录记在 offscanprog.ini（每 20 张+停止+退出时落盘），重开从上次做完的那张往后扫，前面的一张都不再打开；菜单合并成「递归慢扫描当前文件夹」+「跟随文件夹：点哪个文件夹就扫哪个」，去掉冗余的「立即从头」"
+#define APP_VER_NOTE L"目录级缩略图索引：每个文件夹在 thumbdir_00..49.idx 里记一条（图片数/已入库数/目录修改时间），50 片按目录哈希分片、启动读进内存、查一个目录 O(1)；整目录已缩完且没改动过就直接跳过，一张文件头都不开。右键可查「这个文件夹的缩略图读过没有」"
 #define APP_VER_NOTE_WSTR APP_VER_NOTE
 
 #endif // VIEWER_VERSION_H

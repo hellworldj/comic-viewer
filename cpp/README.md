@@ -5,19 +5,19 @@
 
 - 源码：[`main.cpp`](main.cpp)（Win32 + WIC 解码 + GDI 双缓冲 + miniz，约 4600 行）
 - 内置解压：[`third_party/`](third_party/)（miniz 2.2.0，只管 zip/cbz）
-- 成品：[`../release/连续看图C++.exe`](../release/连续看图C++.exe)（v3.11.11，4.7 MB，静态 CRT，含内置 WebP 解码器）；本地构建产物在 `dist/`，不入库
+- 成品：[`../release/连续看图C++.exe`](../release/连续看图C++.exe)（v3.11.12，4.7 MB，静态 CRT，含内置 WebP 解码器）；本地构建产物在 `dist/`，不入库
 - 部署：`build.bat` 编完自动同步到同目录 `deploy.txt` 里写的路径（本机是 TabExplorer 的 `viewers\picture\` 看图分支，日常双击用的就是这份，exe + README 一起覆盖）；`deploy.txt` 只在本机，不入库
 
-## 版本号（v3.11.11，2026-12-13）
+## 版本号（v3.11.12，2026-12-13）
 
 版本号只写在 **`version.h`** 一个文件里，每次发版只改那 4 个数字 + 日期 + 一句话说明，四处自动跟着变：
 
 | 出口 | 取值 |
 | --- | --- |
-| 窗口标题 | `连续看图工具 · C++ 版 v3.11.11` |
-| 右键菜单末项 | `关于 · v3.11.11（2026-12-13）`，点开是版本框（版本、日期、本版改动、编译时间、程序位置） |
-| `log.txt` 开头 | `[ver] v3.11.11 2026-12-13 指定文件夹慢扫描限速：每张歇一拍（默认 300ms）`（`READER_LOG=1` 时） |
-| exe 属性 → 详细信息 | 文件版本 / 产品版本 = `3.11.11`（`resources.rc` 里 `#include "version.h"`，FILEVERSION 用同一组宏） |
+| 窗口标题 | `连续看图工具 · C++ 版 v3.11.12` |
+| 右键菜单末项 | `关于 · v3.11.12（2026-12-13）`，点开是版本框（版本、日期、本版改动、编译时间、程序位置） |
+| `log.txt` 开头 | `[ver] v3.11.12 2026-12-13 指定文件夹慢扫描限速：每张歇一拍（默认 300ms）`（`READER_LOG=1` 时） |
+| exe 属性 → 详细信息 | 文件版本 / 产品版本 = `3.11.12`（`resources.rc` 里 `#include "version.h"`，FILEVERSION 用同一组宏） |
 
 发版步骤：改 `version.h` → `build.bat` 重编 → 本表加一行 → 同步 `dist` 与归档副本 → 把 `dist\连续看图C++.exe` 覆盖到仓库 `release\连续看图C++.exe`、更新 `release\README.md` 的版本表（版本、大小、哈希）→ 一起提交推送。
 `version.h`、`main.cpp`、`build.bat` 在仓库里；`resources.rc` 与 `app.ico` 只在本地构建目录（图标不入库）。编译中间产物（`cpp/dist/`、`cpp/*.exe`）在 `.gitignore` 里，仓库只留 `release/` 这一份成品；`.gitattributes` 把 `*.exe`/`*.dll`/`*.a` 标成 binary。

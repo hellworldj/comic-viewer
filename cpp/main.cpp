@@ -3759,8 +3759,10 @@ struct OffScan {
     bool skipping;             // 续扫时还在跳过续点之前的文件
     std::wstring lastDone;     // 本轮最后做完的文件（写进度的用）
     int resumeSkipped;         // 这一轮靠续点跳过了多少张（只用于状态条/日志）
+    int skippedDirs;           // 靠目录表整目录跳过多少个目录
+    int skippedFiles;          // 靠目录表整目录跳过多少张
     OffScan() : running(false), stop(false), notified(false), targetW(0), exif(true),
-                skipping(false), resumeSkipped(0) { done = 0; bad = 0; total = 0; }
+                skipping(false), resumeSkipped(0), skippedDirs(0), skippedFiles(0) { done = 0; bad = 0; total = 0; }
 };
 static OffScan g_off;
 
@@ -3798,15 +3800,135 @@ static void LoadOffScanProgress() {
     g_off.skipping = true;
 }
 
+// ---------------------------------------------------------------- 目录级缓存索引
+// 「这个文件夹的缩略图数据库读过没有」以前没法直接回答：只能把这个目录的每张图都算一遍
+// 缓存键、拿去库里查，几百张目录就是几百次查找；递归扫描更是每进一个子目录都要把每张图的
+// 文件头打开一次才知道做没做过。
+// 这里加一张目录表：一个目录一行，记 图片总数 / 已入库数 / 目录最后修改时间。
+// 磁盘上分 50 个片（片号 = 目录路径哈希 % 50），每片大约 40 条起步、写满了继续往后追加；
+// 启动时把 50 片一次读进内存做成 map，运行时查一个目录是 O(1)，不需要跨片线性找，
+// 分片只是为了让单个文件不至于长到几 MB 难维护。
+// 目录 mtime 变过（里头新增/删掉/改名了文件）就把旧记录当废纸，下次重扫。
+struct DirCacheRec { int total; int done; long long mtime; };
+static std::map<std::wstring, DirCacheRec> g_dirrec;
+static bool g_dirrecLoaded = false;
+
+static std::wstring LowerPathKey(const std::wstring& s) {
+    std::wstring r = s;
+    for (size_t i = 0; i < r.size(); i++) if (r[i] >= L'A' && r[i] <= L'Z') r[i] = (wchar_t)(r[i] + 32);
+    return r;
+}
+
+static long long DirMTime(const std::wstring& dir) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(dir.c_str(), GetFileExInfoStandard, &fa)) return -1;
+    return ((long long)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+}
+
+static std::wstring DirRecFile(int shard) {
+    wchar_t n[64];
+    swprintf(n, 64, L"thumbdir_%02d.idx", shard);
+    return Join(ExeDir(), n);
+}
+
+static std::string WToUtf8Str(const std::wstring& w) {
+    if (w.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)n, '\0');
+    if (n) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+static void DirRecLoad() {
+    if (g_dirrecLoaded) return;
+    g_dirrecLoaded = true;
+    for (int sh = 0; sh < 50; sh++) {
+        std::wstring p = DirRecFile(sh);
+        FILE* f = _wfopen(p.c_str(), L"rb");
+        if (!f) continue;
+        char line[4096];
+        while (fgets(line, sizeof(line), f)) {
+            int total = 0, done = 0, off = 0;
+            long long mt = 0;
+            // 格式：total|done|mtime|完整路径（路径放最后，文件名里不会有 '|'）
+            if (sscanf(line, "%d|%d|%lld|%n", &total, &done, &mt, &off) != 3 || off <= 0) continue;
+            std::string raw(line + off);
+            while (!raw.empty() && (raw[raw.size() - 1] == '\n' || raw[raw.size() - 1] == '\r'))
+                raw.erase(raw.size() - 1);
+            std::wstring path = Utf8ToWide(raw.c_str());
+            if (path.empty()) continue;
+            DirCacheRec r;
+            r.total = total;
+            r.done = done;
+            r.mtime = mt;
+            g_dirrec[LowerPathKey(path)] = r;     // 同一目录追加过多次：最后一条为准
+        }
+        fclose(f);
+    }
+}
+
+// 写一条（内存里同时更新）。同一目录反复扫会追加多条，文件长到 2MB 就把这一片重写压一遍。
+static void DirRecPut(const std::wstring& dir, int total, int done) {
+    DirRecLoad();
+    std::wstring key = LowerPathKey(dir);
+    DirCacheRec r;
+    r.total = total;
+    r.done = done;
+    r.mtime = DirMTime(dir);
+    g_dirrec[key] = r;
+    std::wstring p = DirRecFile((int)(ScanDirHash(key) % 50));
+    FILE* f = _wfopen(p.c_str(), L"ab");
+    if (!f) return;
+    std::string line = std::to_string(total) + "|" + std::to_string(done) + "|" +
+                       std::to_string(r.mtime) + "|" + WToUtf8Str(dir) + "\n";
+    fwrite(line.c_str(), 1, line.size(), f);
+    long long sz = (long long)_ftelli64(f);
+    fclose(f);
+    if (sz > 2LL * 1024 * 1024) {
+        // 压缩重写这一片：只留每个目录的最后一条
+        FILE* w = _wfopen(p.c_str(), L"wb");
+        if (!w) return;
+        for (std::map<std::wstring, DirCacheRec>::iterator it = g_dirrec.begin(); it != g_dirrec.end(); ++it) {
+            if ((int)(ScanDirHash(it->first) % 50) != (int)(ScanDirHash(key) % 50)) continue;
+            std::string l = std::to_string(it->second.total) + "|" + std::to_string(it->second.done) + "|" +
+                            std::to_string(it->second.mtime) + "|" + WToUtf8Str(it->first) + "\n";
+            fwrite(l.c_str(), 1, l.size(), w);
+        }
+        fclose(w);
+    }
+}
+
+// 整个目录都缩完了吗？文件数对得上、全部入过库、目录 mtime 没变才算「读过」
+static bool DirRecIsCached(const std::wstring& dir, int fileCount, int* outTotal) {
+    DirRecLoad();
+    std::map<std::wstring, DirCacheRec>::iterator it = g_dirrec.find(LowerPathKey(dir));
+    if (it == g_dirrec.end()) return false;
+    const DirCacheRec& r = it->second;
+    if (outTotal) *outTotal = r.total;
+    if (r.total <= 0 || r.done < r.total) return false;
+    if (r.total != fileCount) return false;          // 目录里文件数变了
+    if (r.mtime != DirMTime(dir)) return false;      // 目录改动过，旧记录不作数
+    return true;
+}
+
+// 取原始记录（不判断是否仍然有效），给「查缓存状态」用
+static bool DirRecGet(const std::wstring& dir, DirCacheRec& out) {
+    DirRecLoad();
+    std::map<std::wstring, DirCacheRec>::iterator it = g_dirrec.find(LowerPathKey(dir));
+    if (it == g_dirrec.end()) return false;
+    out = it->second;
+    return true;
+}
+
 // 单张：探方向 → 算缓存键 → 没命中就解码入库
-static void OffScanOne(const std::wstring& full) {
+static bool OffScanOne(const std::wstring& full) {
     Page p;
     MakePage(DirNameOf(full), FileNameOf(full), L"", p);
     p.name = FileNameOf(full);
     int w = 0, h = 0, o = 1;
     {
         Com<IWICBitmapDecoder> dec;
-        if (!WicOpenFile(p.fsPath, 0, dec, w, h, o)) { g_off.bad++; return; }
+        if (!WicOpenFile(p.fsPath, 0, dec, w, h, o)) { g_off.bad++; return false; }
     }
     // natW/natH 存文件头原始像素（3.11.3 之后的约定），ThumbTargetW 自己按 autoExif 摆正
     p.natW = w;
@@ -3824,10 +3946,11 @@ static void OffScanOne(const std::wstring& full) {
     hit.Free();                                  // Dib 没有析构，必须自己还 GDI 位图
     if (!have) {
         Dib d;
-        if (!DecodePage(p, tw, orient, -1, d)) g_off.bad++;
-        else ThumbSave(HashOf(key), d);
+        if (!DecodePage(p, tw, orient, -1, d)) { g_off.bad++; return false; }
+        ThumbSave(HashOf(key), d);
         d.Free();
     }
+    return true;
 }
 
 // 慢扫描的“歇一拍”：按 50ms 切片睡，中间随时能被停止键打断
@@ -3845,29 +3968,43 @@ static void OffScanDir(const std::wstring& dir, int depth) {
     if (g_off.stop || g.quit || depth > 8) return;
     std::vector<std::wstring> names;
     ListImageNames(dir, names);
-    for (size_t k = 0; k < names.size(); k++) {
-        if (g_off.stop || g.quit) return;
-        std::wstring full = Join(dir, names[k].c_str());
-        if (g_off.skipping) {
-            // 续扫：续点之前的都是上次做完的，连文件头都不打开，只按路径跳过
-            if (_wcsicmp(full.c_str(), g_off.resumeLast.c_str()) == 0) g_off.skipping = false;
-            g_off.resumeSkipped++;
-            continue;
+    // 目录表里这个目录已经「全缩完、且没改动过」：一张都不用打开，直接往下钻
+    if (!g_off.skipping && DirRecIsCached(dir, (int)names.size(), nullptr)) {
+        g_off.skippedDirs++;
+        g_off.skippedFiles += (int)names.size();
+        g_off.lastDone = names.empty() ? L"" : Join(dir, names[names.size() - 1].c_str());
+        if (!g_off.lastDone.empty()) SaveOffScanProgress(g_off.lastDone);
+    } else {
+        int okCount = 0;
+        for (size_t k = 0; k < names.size(); k++) {
+            if (g_off.stop || g.quit) return;
+            std::wstring full = Join(dir, names[k].c_str());
+            if (g_off.skipping) {
+                // 续扫：续点之前的都是上次做完的，连文件头都不打开，只按路径跳过
+                if (_wcsicmp(full.c_str(), g_off.resumeLast.c_str()) == 0) g_off.skipping = false;
+                g_off.resumeSkipped++;
+                okCount++;
+                continue;
+            }
+            g_off.total++;
+            bool ok = OffScanOne(full);
+            g_off.done++;
+            if (ok) okCount++;
+            g_off.lastDone = full;
+            if ((g_off.done % 20) == 0) {
+                SaveOffScanProgress(g_off.lastDone);      // 每 20 张落一次盘，强杀最多重做 20 张
+                if (g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)0, 0);
+            }
+            // 节奏档：每张之间歇 g.offScanMs。这就是“慢”所在——全速时同一批活几秒干完，
+            // 慢速时它退到后台，你翻页看大图基本感觉不到它在抢解码线程和磁盘。
+            if (g.offScanMs > 0) {
+                OffScanSleep(g.offScanMs);
+                if (g_off.done % 20 == 0 && g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)0, 0);
+            }
         }
-        g_off.total++;
-        OffScanOne(full);
-        g_off.done++;
-        g_off.lastDone = full;
-        if ((g_off.done % 20) == 0) {
-            SaveOffScanProgress(g_off.lastDone);      // 每 20 张落一次盘，强杀最多重做 20 张
-            if (g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)0, 0);
-        }
-        // 节奏档：每张之间歇 g.offScanMs。这就是“慢”所在——全速时同一批活几秒干完，
-        // 慢速时它退到后台，你翻页看大图基本感觉不到它在抢解码线程和磁盘。
-        if (g.offScanMs > 0) {
-            OffScanSleep(g.offScanMs);
-            if (g_off.done % 20 == 0 && g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)0, 0);
-        }
+        // 这一层做完（没被打断）就记一条目录记录：下次进来先看记录，整目录都缩过就连文件头都不开
+        if (!g_off.stop && !g.quit && !names.empty() && okCount == (int)names.size())
+            DirRecPut(dir, (int)names.size(), okCount);
     }
     // 再往下钻子目录（跳过隐藏目录，跟界面里“显示隐藏”设置一致）
     WIN32_FIND_DATAW fd;
@@ -3903,7 +4040,9 @@ static void OffScanThreadProc(std::wstring dir, int targetW) {
     g_off.running = false;
     LogL(L"离线慢扫描 结束 成功=" + std::to_wstring(g_off.done.load()) + L" 失败=" +
          std::to_wstring(g_off.bad.load()) + L" 共 " + std::to_wstring(g_off.total.load()) +
-         L" 续扫跳过=" + std::to_wstring(g_off.resumeSkipped));
+         L" 续扫跳过=" + std::to_wstring(g_off.resumeSkipped) +
+         L" 目录表跳过=" + std::to_wstring(g_off.skippedDirs) + L"个目录/" +
+         std::to_wstring(g_off.skippedFiles) + L"张");
     if (g.hwnd) PostMessageW(g.hwnd, WM_APP + 7, (WPARAM)1, 0);
     CoUninitialize();
 }
@@ -3921,6 +4060,8 @@ static void StartOffScan(const std::wstring& dir) {
     g_off.targetW = 0;                                // 0 = 每张按自己的宽高比现算
     g_off.lastDone.clear();
     g_off.resumeSkipped = 0;
+    g_off.skippedDirs = 0;
+    g_off.skippedFiles = 0;
     LoadOffScanProgress();                            // 这个目录扫过就接着上次的位置，不用从第一张重来
     if (g.hwnd) {
         wchar_t t[512];
@@ -6588,7 +6729,7 @@ enum {
     IDM_TGAP_BASE,           // +0 紧贴  +1 窄  +2 标准  +3 宽，另有 +9 手动输入
     IDM_TGAP_MANUAL = IDM_TGAP_BASE + 9,
     IDM_SLOWSCAN,
-    IDM_OFFSCAN_PICK, IDM_OFFSCAN_STOP, IDM_OFFSCAN_INFO, IDM_OFFSCAN_FOLLOW,
+    IDM_OFFSCAN_PICK, IDM_OFFSCAN_STOP, IDM_OFFSCAN_INFO, IDM_OFFSCAN_FOLLOW, IDM_DIRREC_INFO,
     IDM_OFFSCAN_RATE_BASE = 1500,   // +0 很慢(800ms) +1 标准(300ms) +2 快(120ms) +3 全速(0)
     IDM_SORT_NAME_ASC = 1520, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC, IDM_SORT_MARK,
     IDM_UNIW, IDM_FULL, IDM_SLIDE, IDM_SLIDE2, IDM_SLIDE3, IDM_SLIDE5, IDM_SLIDE8,
@@ -7196,6 +7337,7 @@ static void ShowMenu(HWND hwnd) {
                       g_off.total.load(), g_off.bad.load() > 0 ? L"，有失败" : L"");
         AppendMenuW(m, MF_STRING, IDM_OFFSCAN_INFO, ib);
     }
+    AppendMenuW(m, MF_STRING, IDM_DIRREC_INFO, L"这个文件夹的缩略图读过没有…");
 
     HMENU subS = CreatePopupMenu();
     AppendMenuW(subS, MF_STRING | (g.sortMode == 0 ? MF_CHECKED : 0), IDM_SORT_NAME_ASC, L"名字升序（1→9、A→Z）");
@@ -9542,6 +9684,38 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.stHint = g.offScanFollow ? L"跟随文件夹已开：在左树点哪个文件夹就递归扫哪个"
                                        : L"跟随文件夹已关：只手动点菜单才扫";
             InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case IDM_DIRREC_INFO: {
+            if (g.dir.empty()) {
+                MessageBoxW(hwnd, L"先打开一个文件夹再查。", L"缩略图缓存状态", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            int cnt = (int)g.pages.size();
+            int recTotal = 0;
+            wchar_t b[1400];
+            if (DirRecIsCached(g.dir, cnt, &recTotal)) {
+                swprintf(b, 1400,
+                         L"读过了：这个文件夹的缩略图全在库里。\n\n目录：%ls\n张数：%d 张\n\n"
+                         L"目录没改动过（修改时间对得上），打开时不会再重算，全部从 thumbdb2 直接取。",
+                         g.dir.c_str(), recTotal);
+            } else {
+                DirCacheRec r;
+                if (DirRecGet(g.dir, r)) {
+                    swprintf(b, 1400,
+                             L"读过，但不完整或被改过。\n\n目录：%ls\n记录：%d / %d 张\n当前文件数：%d 张\n"
+                             L"目录修改时间：%ls\n\n缺的会由「递归慢扫描」补上。",
+                             g.dir.c_str(), r.done, r.total, cnt,
+                             r.mtime == DirMTime(g.dir) ? L"没变（是文件数或完成数对不上）"
+                                                        : L"变过（目录里增删/改过文件，旧记录作废）");
+                } else {
+                    swprintf(b, 1400,
+                             L"没读过：目录表里没有这个文件夹。\n\n目录：%ls\n当前 %d 张\n\n"
+                             L"右键「递归慢扫描当前文件夹（含子目录）」就会把它（连同子目录）缩完并记账。",
+                             g.dir.c_str(), cnt);
+                }
+            }
+            MessageBoxW(hwnd, b, L"缩略图缓存状态", MB_OK | MB_ICONINFORMATION);
             return 0;
         }
         case IDM_OFFSCAN_STOP: {
