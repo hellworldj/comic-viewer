@@ -807,8 +807,11 @@ struct App {
     int markFilter;    // 标签筛选（只看文件夹/压缩包格子）：-2 不限  -1 只看未标记  >=0 只看该状态 id
     bool slowScan;     // 后台慢扫描：闲着的时候把整个目录的缩略图慢慢补出来
     int offScanMs;     // 指定文件夹慢扫描的节奏：每缩完一张歇多少毫秒（0 = 全速不歇）
-    int scanIdx;       // 慢扫描走到第几页（每次目录切换或手动重扫归零）
+    int scanIdx;       // 慢扫描走到第几页（手动重扫归零，正常切换按记录续扫）
     int scanQueued;    // 本轮慢扫描已经投出去的张数（只用来出诊断日志）
+    std::wstring scanLastName;   // 上次预读扫到的最后一页（按文件名记，目录里增删页也能对上）
+    int scanSavedTotal;          // 上次记录时的页数，仅用于日志
+    bool scanRestorePending;     // 等页表铺完再按文件名定位续扫位置
     int viewMode;      // 0 单栏 1 三栏
     int pane3Pct;      // 三栏窗口宽度占工作区的百分比（0 = 不按百分比，用记忆位置或自动撑开）
     RECT rect1, rect3; // 单栏 / 三栏各自的窗口位置，来回切换时各归各的
@@ -916,7 +919,7 @@ struct App {
             treeW(280), thumbW(220), treeWUser(false), thumbWUser(false),
             dragSplit(0), dragX0(0), dragTree0(0), dragThumb0(0), dragThumbPane(0), dragThumbSb(0), dragThumbSbDy(0), dragThumbY0(0), dragThumbScroll0(0), dragThumbRow(0), selIndex(-1), probeNext(-1), probeTotal(0), probeTick(0), layoutDirty(false), multiAnchor(-1),
             treeScroll(0), thumbScroll(0), treeScrollX(0), treeContentW(0), treeCWdirty(true),
-            dragTreeSb(0), dragTreeSbDy(0), dragTreeHSb(0), dragTreeHSbDx(0), slowScan(true), scanIdx(0), scanQueued(0), offScanMs(300),
+            dragTreeSb(0), dragTreeSbDy(0), dragTreeHSb(0), dragTreeHSbDx(0), slowScan(true), scanIdx(0), scanQueued(0), scanSavedTotal(0), scanRestorePending(false), offScanMs(300),
             fontUI(nullptr), fontSmall(nullptr), uiPx(14), smallPx(13), dpi(96), rowH(24),
             quit(false), gen(0), backDC(nullptr), backBM(nullptr), backW(0), backH(0),
             stHint(L"滚轮连续看图 · 双击切三栏 · 右键出菜单 · 拖图片/压缩包进来直接打开"),
@@ -1586,17 +1589,18 @@ static void WorkerLoop() {
 
         Dib d;
         bool ok = false;
+        bool fromCache = false;      // 命中 thumbdb2：只是把 RAW 从库里读出来建位图，没有重新解码
         DWORD tDec = GetTickCount();
         std::wstring what = (job.kind == 1 ? L"缩略图 " : L"整页 ") +
                             (src.fsPath.empty() ? src.zipArc >= 0 ? L"zip条目" : L"?" : src.fsPath);
         DiagOp(what);
         if (job.kind == 1 && !cacheKey.empty()) {
             Dib c;
-            if (ThumbLoad(HashOf(cacheKey), c)) { d = c; ok = true; }
+            if (ThumbLoad(HashOf(cacheKey), c)) { d = c; ok = true; fromCache = true; }
         }
         if (!ok) ok = DecodePage(src, job.targetW, src.orientation, job.band, d);
         if (ok && job.kind == 1 && !cacheKey.empty()) ThumbSave(HashOf(cacheKey), d);
-        OpDone(what + (ok ? L" 解码完成" : L" 解码失败"), tDec, 500);
+        OpDone(what + (ok ? (fromCache ? L" 缓存命中" : L" 解码完成") : L" 解码失败"), tDec, 500);
         DiagOp(L"");
 
         int ratioFix = 0;
@@ -3555,9 +3559,90 @@ static int ScanMissingCount() {
     return miss;
 }
 
+static std::wstring IniPath();
+
+// 预读进度按目录分开记：段名用目录路径的哈希，值是「上次扫到的最后一页文件名」。
+// 用文件名而不是页码，是因为同一个目录里插了新页会让后面的页码整体后移，
+// 按页码续就会跳过一批没缩的图。
+static unsigned long long ScanDirHash(const std::wstring& s) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+        h ^= (unsigned long long)(unsigned short)c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static std::wstring ScanSection(const std::wstring& dir) {
+    wchar_t b[64];
+    swprintf(b, 64, L"scan%016llx", ScanDirHash(dir));
+    return b;
+}
+
+static void SaveScanProgress() {
+    if (g.dir.empty()) return;
+    int last = g.scanIdx - 1;
+    if (g.scanRestorePending) return;                        // 还没定位，别写脏位置
+    if (last < 0 || last >= (int)g.pages.size()) return;     // 刚绕回表头或表还空
+    std::wstring sec = ScanSection(g.dir);
+    std::wstring ini = IniPath();
+    wchar_t b[64];
+    swprintf(b, 64, L"%d", (int)g.pages.size());
+    WritePrivateProfileStringW(sec.c_str(), L"total", b, ini.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"last", g.pages[(size_t)last].name.c_str(), ini.c_str());
+}
+
+static void LoadScanProgress() {
+    g.scanLastName.clear();
+    g.scanSavedTotal = 0;
+    g.scanRestorePending = false;
+    if (g.dir.empty()) return;
+    std::wstring sec = ScanSection(g.dir);
+    std::wstring ini = IniPath();
+    wchar_t buf[1024];
+    ZeroMemory(buf, sizeof(buf));
+    GetPrivateProfileStringW(sec.c_str(), L"last", L"", buf, 1024, ini.c_str());
+    if (!buf[0]) return;
+    g.scanLastName = buf;
+    g.scanSavedTotal = (int)GetPrivateProfileIntW(sec.c_str(), L"total", 0, ini.c_str());
+    g.scanRestorePending = true;
+}
+
+static void ClearScanProgress() {
+    if (g.dir.empty()) return;
+    WritePrivateProfileStringW(ScanSection(g.dir).c_str(), nullptr, nullptr, IniPath().c_str());
+    g.scanRestorePending = false;
+    g.scanLastName.clear();
+}
+
 static void SlowScanTick() {
     if (!g.hwnd) { return; }
     if (!g.slowScan || g.pages.empty()) { KillTimer(g.hwnd, 16); return; }
+    // 续扫定位：页表还没铺完就等，铺完了再按上次那个文件名找回来
+    if (g.scanRestorePending) {
+        if (!g.feedDone) return;
+        g.scanRestorePending = false;
+        int at = -1;
+        if (!g.scanLastName.empty()) {
+            for (size_t i = 0; i < g.pages.size(); i++) {
+                if (_wcsicmp(g.pages[i].name.c_str(), g.scanLastName.c_str()) == 0) { at = (int)i; break; }
+            }
+        }
+        if (at >= 0) {
+            g.scanIdx = at + 1;
+            LogL(L"慢扫描 续扫：从第 " + std::to_wstring(at + 2) + L" 页接着走（上次扫到 " +
+                 g.scanLastName + L"，本目录共 " + std::to_wstring(g.pages.size()) + L" 页）");
+            g.stHint = L"预读续扫：第 " + std::to_wstring(at + 2) +
+                L" / " + std::to_wstring(g.pages.size()) + L" 页起（已缩过的直接从缓存取）";
+            InvalidateRect(g.hwnd, nullptr, FALSE);
+        } else {
+            g.scanIdx = 0;
+            LogL(L"慢扫描 续扫：没找到上次那一页（目录变动过？），从头走");
+        }
+        g.scanLastName.clear();
+    }
     std::unique_lock<std::mutex> lk(g.m);
     if (!g.q.empty()) return;                          // 队列里有正事（正图/可见缩略图）就让路
     // 顶部这页还没解出来：说明人正在看，先不抢解码线程
@@ -3573,7 +3658,8 @@ static void SlowScanTick() {
     for (size_t i = 0; i < g.pages.size(); i++) used += g.pages[i].thumb.Bytes();
     if (used > 200LL * 1000 * 1000) { KillTimer(g.hwnd, 16); return; }   // 内存到顶就收工
     int n = (int)g.pages.size();
-    if (g.scanIdx < 0 || g.scanIdx >= n) g.scanIdx = 0;
+    if (g.scanIdx < 0) g.scanIdx = 0;
+    if (g.scanIdx >= n) g.scanIdx = g.feedDone ? 0 : n - 1;   // 页表还在长就先停在末尾，别把续扫位置冲掉
     int scanned = 0, queued = 0;
     while (scanned < n && queued < 1) {
         int i = g.scanIdx;
@@ -3590,6 +3676,7 @@ static void SlowScanTick() {
     }
     if (queued) {
         g.scanQueued++;
+        if (g.scanQueued % 20 == 0) SaveScanProgress();   // 每 20 张落一次盘，断电最多退 20 张
         if (g.scanQueued % 100 == 0)
             LogL(L"慢扫描 已投 " + std::to_wstring(g.scanQueued) + L" 张，剩 " +
                  std::to_wstring(ScanMissingCount()) + L" 张未缩");
@@ -3600,17 +3687,21 @@ static void SlowScanTick() {
     // 真扫完了才停表；只是方向没探出来的话也留着表等探测。
     if (ScanMissingCount() == 0) {
         if (!g.feedDone) { g.scanIdx = 0; return; }
+        SaveScanProgress();
         LogL(L"慢扫描完成 已投 " + std::to_wstring(g.scanQueued) + L" 张");
         KillTimer(g.hwnd, 16);
     }
 }
 
-// 打开另一本 / 换目录 / 手动点「重新扫描」：游标归零，表开起来
-static void StartSlowScan() {
+// 打开另一本 / 换目录：resume=true 时按记录续扫，fasle 时从头
+static void StartSlowScan(bool resume) {
     g.scanIdx = 0;
     g.scanQueued = 0;
-    LogL(L"慢扫描 启动 on=" + std::to_wstring(g.slowScan ? 1 : 0) + L" pages=" +
-         std::to_wstring(g.pages.size()) + L" hwnd=" + std::to_wstring((long long)(size_t)g.hwnd));
+    g.scanRestorePending = false;
+    if (resume) LoadScanProgress();
+    LogL(std::wstring(L"慢扫描 启动 on=") + (g.slowScan ? L"1" : L"0") + L" resume=" +
+         (resume ? L"1" : L"0") + L" pages=" + std::to_wstring(g.pages.size()) +
+         L" hwnd=" + std::to_wstring((long long)(size_t)g.hwnd));
     if (!g.hwnd) return;
     if (g.slowScan && !g.pages.empty()) SetTimer(g.hwnd, 16, 300, nullptr);
     else KillTimer(g.hwnd, 16);
@@ -4129,7 +4220,7 @@ static void AfterLoad(const std::wstring* jumpToName) {
     SyncVisible();
     SyncThumbs();
     KickThumbs();
-    StartSlowScan();          // 换了一本：慢扫描游标归零，表按开关决定开不开
+    StartSlowScan(true);          // 换书/换目录：按本目录记录的位置续扫，没记录就从头
     if (jumpToName) {
         for (size_t i = 0; i < g.pages.size(); i++) {
             if (_wcsicmp(g.pages[i].name.c_str(), jumpToName->c_str()) == 0 ||
@@ -9384,15 +9475,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case IDM_SLOWSCAN: {
+            if (g.slowScan) SaveScanProgress();       // 关之前把扫到哪儿记下来
             g.slowScan = !g.slowScan;
-            if (g.slowScan) StartSlowScan(); else { KillTimer(hwnd, 16); g.stInfo = L"慢扫描已关"; }
+            if (g.slowScan) StartSlowScan(true); else { KillTimer(hwnd, 16); g.stInfo = L"慢扫描已关"; }
             SaveConfig();
             UpdateStatusText();
             return 0;
         }
         case IDM_SLOWSCAN_NOW: {
             g.slowScan = true;
-            StartSlowScan();
+            ClearScanProgress();                      // 手动「从头」就把记录作废，免得下次又续到旧位置
+            StartSlowScan(false);
             SaveConfig();
             return 0;
         }
@@ -9477,6 +9570,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY: {
         SaveConfig();
+        SaveScanProgress();          // 关程序前把预读扫到哪儿记下来，下次接着这个位置走
         g_off.stop = true;
         if (g_off.th.joinable()) g_off.th.join();
         {
