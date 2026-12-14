@@ -60,6 +60,75 @@ static std::wstring Join(const std::wstring& a, const wchar_t* b) {
     return a + L"\\" + b;
 }
 
+static std::wstring IniPath();
+
+// ---------------------------------------------------------------- 缓存目录
+// 缩略图库、目录表、尺寸缓存、递归扫描进度以前都散在 exe 旁边，文件一多就看不出来哪个是哪个。
+// 现在统一收进一个目录：默认 exe\cache，可以在 ini 的 [app] cachedir 里改成任意绝对路径
+// （或者相对 exe 的路径）。目录不存在会逐级创建，建不出来就退回 exe\cache 兜底。
+static bool DirExistsW(const std::wstring& d) {
+    DWORD a = GetFileAttributesW(d.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+static void EnsureDirTree(const std::wstring& dir) {
+    if (dir.empty()) return;
+    // 从第 3 个字符往后找分隔符逐级创建（跳过 "C:" 或 "\\\\" 这种开头）
+    size_t start = 2;
+    if (dir.size() > 2 && dir[0] == L'\\' && dir[1] == L'\\') start = 2;
+    for (size_t i = start; i < dir.size(); i++) {
+        if (dir[i] != L'\\' && dir[i] != L'/') continue;
+        std::wstring part = dir.substr(0, i);
+        if (part.size() >= 2 && part[1] == L':') {
+            if (part.size() == 2) continue;              // 盘符根已经存在
+        }
+        CreateDirectoryW(part.c_str(), nullptr);
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+}
+
+static std::wstring g_cacheDir;
+
+static std::wstring CacheDir() {
+    if (!g_cacheDir.empty()) return g_cacheDir;
+    wchar_t buf[1024];
+    ZeroMemory(buf, sizeof(buf));
+    GetPrivateProfileStringW(L"app", L"cachedir", L"", buf, 1024, IniPath().c_str());
+    std::wstring d = buf;
+    if (d.empty()) d = Join(ExeDir(), L"cache");
+    else if (!(d.size() >= 2 && d[1] == L':') && d.compare(0, 2, L"\\\\") != 0)
+        d = Join(ExeDir(), d.c_str());               // 相对路径按 exe 目录解析
+    EnsureDirTree(d);
+    if (!DirExistsW(d)) d = Join(ExeDir(), L"cache");
+    EnsureDirTree(d);
+    if (!DirExistsW(d)) return ExeDir();              // 连 cache 都建不出来：退回旧行为
+    g_cacheDir = d;
+    return g_cacheDir;
+}
+
+// 第一次启用缓存目录时，把 exe 旁边散的旧缓存文件整体搬进去，不然等于白建一遍缓存
+static void MigrateCacheToDir() {
+    std::wstring cd = CacheDir();
+    if (cd.empty() || _wcsicmp(cd.c_str(), ExeDir().c_str()) == 0) return;
+    const wchar_t* names[] = { L"thumbdb2.dat", L"thumbdb2.idx", L"sizecache.dat", L"offscanprog.ini" };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        std::wstring o = Join(ExeDir(), names[i]);
+        std::wstring n = Join(cd, names[i]);
+        if (GetFileAttributesW(o.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (GetFileAttributesW(n.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        MoveFileW(o.c_str(), n.c_str());              // 搬失败（被占用）就留旧文件，不影响使用
+    }
+    for (int i = 0; i < 50; i++) {
+        wchar_t nm[32];
+        swprintf(nm, 32, L"thumbdir_%02d.idx", i);
+        std::wstring o = Join(ExeDir(), nm);
+        std::wstring n = Join(cd, nm);
+        if (GetFileAttributesW(o.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (GetFileAttributesW(n.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        MoveFileW(o.c_str(), n.c_str());
+    }
+}
+
 // 临时诊断日志：exe 目录 log.txt
 static int g_logFlag = -1;      // 设环境变量 READER_LOG=1 才写 log.txt，正式使用时零开销
 static void LogL(const std::wstring& s) {
@@ -526,7 +595,10 @@ struct ThumbDb {
     bool loaded;
     std::wstring dat, idx;
     std::map<unsigned long long, std::pair<long long, int>> at;   // hash -> (偏移, 像素字节数)
-    ThumbDb() : loaded(false) {}
+    FILE* rf;            // 读句柄常开：以前每命中一张就要 open/seek/read/close 一次，
+                         // 几百张目录光开关文件就占掉大半时间
+    long long rfSize;    // 句柄打开时文件有多大，库长过就重开一次（追加写后旧句柄可能读不到尾巴）
+    ThumbDb() : loaded(false), rf(nullptr), rfSize(0) {}
 };
 static ThumbDb& TDB() {
     static ThumbDb db;
@@ -538,8 +610,8 @@ static void ThumbDbEnsure(ThumbDb& db) {
     db.loaded = true;
     // 换新版库文件名：老库里 "ab" 模式取的 ftell 永远是 0，所有条目都指向第一块像素，
     // 命中就会把第一张的缩略图挂到别的页上去（串图）。老库不再读取，留给系统回收。
-    db.dat = Join(ExeDir(), L"thumbdb2.dat");
-    db.idx = Join(ExeDir(), L"thumbdb2.idx");
+    db.dat = Join(CacheDir(), L"thumbdb2.dat");
+    db.idx = Join(CacheDir(), L"thumbdb2.idx");
     FILE* f = _wfopen(db.idx.c_str(), L"rb");
     if (!f) return;
     char line[128];
@@ -567,22 +639,33 @@ static bool ThumbDbGet(unsigned long long h, Dib& out) {
     if (it == db.at.end()) return false;
     long long off = it->second.first;
     int bytes = it->second.second;
-    FILE* f = _wfopen(db.dat.c_str(), L"rb");
-    if (!f) return false;
+    // 读句柄常开，文件长了（追加写）就重开一次，保证尾巴上的新条目也能读到
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    long long sz = -1;
+    if (GetFileAttributesExW(db.dat.c_str(), GetFileExInfoStandard, &fa))
+        sz = ((long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    if (db.rf && (sz < 0 || sz > db.rfSize)) {
+        fclose(db.rf);
+        db.rf = nullptr;
+    }
+    if (!db.rf) {
+        db.rf = _wfopen(db.dat.c_str(), L"rb");
+        if (!db.rf) return false;
+        db.rfSize = sz;
+    }
     bool ok = false;
     int hdr[2] = { 0, 0 };
-    if (_fseeki64(f, off, SEEK_SET) == 0 && fread(hdr, 8, 1, f) == 1) {
+    if (_fseeki64(db.rf, off, SEEK_SET) == 0 && fread(hdr, 8, 1, db.rf) == 1) {
         int w = hdr[0], hh = hdr[1];
         if (w > 0 && hh > 0 && w <= 4096 && hh <= 4096 &&
             (int)((size_t)w * (size_t)hh * 4) == bytes) {
             Dib d = MakeDib(w, hh);
-            if (d.hbm && fread(d.bits, 1, (size_t)bytes, f) == (size_t)bytes) {
+            if (d.hbm && fread(d.bits, 1, (size_t)bytes, db.rf) == (size_t)bytes) {
                 out = d;
                 ok = true;
             }
         }
     }
-    fclose(f);
     return ok;
 }
 
@@ -598,6 +681,7 @@ static void ThumbDbPut(unsigned long long h, Dib& d) {
     if (GetFileAttributesExW(db.dat.c_str(), GetFileExInfoStandard, &fa)) {
         unsigned long long sz = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
         if (sz > 160ULL * 1024 * 1024) {
+            if (db.rf) { fclose(db.rf); db.rf = nullptr; db.rfSize = 0; }
             DeleteFileW(db.dat.c_str());
             DeleteFileW(db.idx.c_str());
             db.at.clear();
@@ -631,6 +715,7 @@ static void ClearThumbDb() {
     std::unique_lock<std::mutex> lk(db.m);
     ThumbDbEnsure(db);
     db.at.clear();
+    if (db.rf) { fclose(db.rf); db.rf = nullptr; db.rfSize = 0; }
     DeleteFileW(db.dat.c_str());
     DeleteFileW(db.idx.c_str());
 }
@@ -3274,7 +3359,7 @@ static std::mutex g_szcM;      // g_szc 既被界面线程查、也被后台探�
 static bool g_szcLoaded = false;
 static bool g_szcDirty = false;
 
-static std::wstring SizeCachePath() { return Join(ExeDir(), L"sizecache.dat"); }
+static std::wstring SizeCachePath() { return Join(CacheDir(), L"sizecache.dat"); }
 
 static void SizeCacheLoad() {
     if (g_szcLoaded) return;
@@ -3768,7 +3853,7 @@ static OffScan g_off;
 
 // 递归扫描的进度存在 exe 旁边的 offscanprog.ini 里，按「起始目录」分段落：
 // 重开同一棵树时按最后做完的那个文件往后接着扫，前面已做完的连文件头都不再打开。
-static std::wstring OffScanProgPath() { return Join(ExeDir(), L"offscanprog.ini"); }
+static std::wstring OffScanProgPath() { return Join(CacheDir(), L"offscanprog.ini"); }
 
 static void SaveOffScanProgress(const std::wstring& last) {
     if (last.empty()) return;
@@ -3828,7 +3913,7 @@ static long long DirMTime(const std::wstring& dir) {
 static std::wstring DirRecFile(int shard) {
     wchar_t n[64];
     swprintf(n, 64, L"thumbdir_%02d.idx", shard);
-    return Join(ExeDir(), n);
+    return Join(CacheDir(), n);
 }
 
 static std::string WToUtf8Str(const std::wstring& w) {
@@ -6729,7 +6814,7 @@ enum {
     IDM_TGAP_BASE,           // +0 紧贴  +1 窄  +2 标准  +3 宽，另有 +9 手动输入
     IDM_TGAP_MANUAL = IDM_TGAP_BASE + 9,
     IDM_SLOWSCAN,
-    IDM_OFFSCAN_PICK, IDM_OFFSCAN_STOP, IDM_OFFSCAN_INFO, IDM_OFFSCAN_FOLLOW, IDM_DIRREC_INFO,
+    IDM_OFFSCAN_PICK, IDM_OFFSCAN_STOP, IDM_OFFSCAN_INFO, IDM_OFFSCAN_FOLLOW, IDM_DIRREC_INFO, IDM_CACHE_DIR, IDM_CACHE_OPEN,
     IDM_OFFSCAN_RATE_BASE = 1500,   // +0 很慢(800ms) +1 标准(300ms) +2 快(120ms) +3 全速(0)
     IDM_SORT_NAME_ASC = 1520, IDM_SORT_NAME_DESC, IDM_SORT_TIME_ASC, IDM_SORT_TIME_DESC, IDM_SORT_MARK,
     IDM_UNIW, IDM_FULL, IDM_SLIDE, IDM_SLIDE2, IDM_SLIDE3, IDM_SLIDE5, IDM_SLIDE8,
@@ -7338,6 +7423,13 @@ static void ShowMenu(HWND hwnd) {
         AppendMenuW(m, MF_STRING, IDM_OFFSCAN_INFO, ib);
     }
     AppendMenuW(m, MF_STRING, IDM_DIRREC_INFO, L"这个文件夹的缩略图读过没有…");
+    {
+        // 缓存文件统一收在一个目录里（默认 exe\cache），菜单里直接显示位置、点一下就能换
+        wchar_t lb[600];
+        swprintf(lb, 600, L"缓存目录：%ls（点击更换）", CacheDir().c_str());
+        AppendMenuW(m, MF_STRING, IDM_CACHE_DIR, lb);
+        AppendMenuW(m, MF_STRING, IDM_CACHE_OPEN, L"打开缓存目录（缩略图库/目录表/尺寸缓存都在里面）");
+    }
 
     HMENU subS = CreatePopupMenu();
     AppendMenuW(subS, MF_STRING | (g.sortMode == 0 ? MF_CHECKED : 0), IDM_SORT_NAME_ASC, L"名字升序（1→9、A→Z）");
@@ -9718,6 +9810,26 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             MessageBoxW(hwnd, b, L"缩略图缓存状态", MB_OK | MB_ICONINFORMATION);
             return 0;
         }
+        case IDM_CACHE_DIR: {
+            std::wstring d = CacheDir();
+            std::wstring picked;
+            if (PickFolder(L"选一个文件夹放缩略图缓存（可以放别的盘）", d, &picked)) {
+                WritePrivateProfileStringW(L"app", L"cachedir", picked.c_str(), IniPath().c_str());
+                wchar_t b[1100];
+                swprintf(b, 1100,
+                         L"缓存目录改为：\n%ls\n\n重启后生效。下次启动会把 thumbdb2.dat/.idx、"
+                         L"thumbdir_*.idx、sizecache.dat、offscanprog.ini 一起搬过去；"
+                         L"旧文件占着搬不动的话会留在原地，不影响使用。",
+                         picked.c_str());
+                MessageBoxW(hwnd, b, L"缓存目录", MB_OK | MB_ICONINFORMATION);
+            }
+            return 0;
+        }
+        case IDM_CACHE_OPEN: {
+            std::wstring d = CacheDir();
+            ShellExecuteW(hwnd, L"open", d.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
         case IDM_OFFSCAN_STOP: {
             StopOffScan();
             return 0;
@@ -9887,6 +9999,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
 
     LoadConfig();
+    MigrateCacheToDir();          // 第一次启用缓存目录：把散在 exe 旁边的旧缓存搬进 cache 目录
     MakeFonts();
 
     WNDCLASSEXW wc;

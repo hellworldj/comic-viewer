@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 11
-#define APP_VER_PATCH 12
+#define APP_VER_PATCH 13
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.11.12"
-#define APP_VER_WSTR L"3.11.12"
+#define APP_VER_STR  "3.11.13"
+#define APP_VER_WSTR L"3.11.13"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
-#define APP_VER_DATE "2026-12-17"
-#define APP_VER_DATE_WSTR L"2026-12-17"
+#define APP_VER_DATE "2026-12-18"
+#define APP_VER_DATE_WSTR L"2026-12-18"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE L"目录级缩略图索引：每个文件夹在 thumbdir_00..49.idx 里记一条（图片数/已入库数/目录修改时间），50 片按目录哈希分片、启动读进内存、查一个目录 O(1)；整目录已缩完且没改动过就直接跳过，一张文件头都不开。右键可查「这个文件夹的缩略图读过没有」"
+#define APP_VER_NOTE L"缓存文件收进一个目录：默认 exe\\cache，thumbdb2.dat/.idx、thumbdir_00..49.idx、sizecache.dat、offscanprog.ini 都搬进去；ini [app] cachedir 可改成任意路径（右键「缓存目录」选），首次启动自动搬旧文件；另把缩略图库读句柄常开，命中不再每张 open/close"
 #define APP_VER_NOTE_WSTR APP_VER_NOTE
 
 #endif // VIEWER_VERSION_H
