@@ -3544,6 +3544,23 @@ static int QueueThumbJobs(int maxCount) {
     return queued;
 }
 
+// 库里要是已经有这一页的缩略图，就直接挂到页上，不走队列也不算「解一遍」。
+// 键必须跟 worker 里那套逐字对齐（路径 + 大小文本 + |rot|targetW + |e/n + 方向），
+// 差一个字符就查不中，等于白预热。压缩包里的页键里带 #条目名、还要拿 zipM 锁，这里跳过。
+static bool ThumbTryCache(Page& p) {
+    if (p.fsPath.empty() || p.sizeText.empty()) return false;
+    wchar_t b[32];
+    swprintf(b, 32, L"|%d|%d", p.rot, ThumbTargetW(p));
+    int orient = g.autoExif ? p.orientation : 1;
+    std::wstring key = p.fsPath + L"|" + p.sizeText + b + (g.autoExif ? L"|e" : L"|n") +
+                       std::to_wstring(orient);
+    Dib c;
+    if (!ThumbLoad(HashOf(key), c)) return false;
+    p.thumb.Free();
+    p.thumb = c;
+    return true;
+}
+
 // 后台慢扫描：正常使用时 Timer 6 每秒铺 20 张，但只铺当前页 ±100 张。
 // 「慢扫描」是另一路：整套目录从第 0 页走到最后一页，一次只投 1 张、
 // 队列里还有别的活就整拍跳过，专门用来在没人动的时候把那本厚目录慢慢缩完。
@@ -3660,8 +3677,11 @@ static void SlowScanTick() {
     int n = (int)g.pages.size();
     if (g.scanIdx < 0) g.scanIdx = 0;
     if (g.scanIdx >= n) g.scanIdx = g.feedDone ? 0 : n - 1;   // 页表还在长就先停在末尾，别把续扫位置冲掉
-    int scanned = 0, queued = 0;
-    while (scanned < n && queued < 1) {
+    // 一拍里先把「库里已经有」的页批量装进来：命中不占节拍、不进队列，
+    // 否则整本都缩完了也要按 300ms 一张的速度走 90 秒，缓存就等于白建。
+    int scanned = 0, queued = 0, warmed = 0;
+    const int kPreloadPerTick = 40;
+    while (scanned < n && warmed < kPreloadPerTick) {
         int i = g.scanIdx;
         g.scanIdx = (g.scanIdx + 1) % n;
         scanned++;
@@ -3669,10 +3689,24 @@ static void SlowScanTick() {
         if (p.thumb.hbm || p.thumbFailed) continue;
         if (p.natW <= 0 && p.natH <= 0) continue;      // 方向还没探出来，下一轮再说
         if (g.pendThumb[(size_t)i]) continue;
-        g.pendThumb[(size_t)i] = 2;
+        if (ThumbTryCache(p)) {                        // 库里已有：直接挂上，不投队列
+            warmed++;
+            if (warmed % 10 == 0) {
+                long long u = 0;
+                for (size_t k = 0; k < g.pages.size(); k++) u += g.pages[k].thumb.Bytes();
+                if (u > 200LL * 1000 * 1000) { KillTimer(g.hwnd, 16); break; }
+            }
+            continue;
+        }
+        g.pendThumb[(size_t)i] = 2;                    // 库里没有：这一拍只投这一张（走慢节奏）
         Job jb = { i, 1, ThumbTargetW(p), g.gen, -1 };
         g.q.push_back(jb);
         queued++;
+        break;
+    }
+    if (warmed) {
+        // 装进来的页要重画；cached 快照也在用，交给消息循环去刷
+        InvalidateRect(g.hwnd, nullptr, FALSE);
     }
     if (queued) {
         g.scanQueued++;

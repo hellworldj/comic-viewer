@@ -4,9 +4,9 @@
 
 | 文件 | 版本 | 大小 | 说明 |
 |---|---|---|---|
-| `连续看图C++.exe` | v3.11.9（2026-12-14） | 4,759,259 B | Win32 + GDI/GDI+，静态链接，Win7 及以上可跑 |
+| `连续看图C++.exe` | v3.11.10（2026-12-15） | 4,760,164 B | Win32 + GDI/GDI+，静态链接，Win7 及以上可跑 |
 
-- 哈希：`735DA781813342BD`（`Get-FileHash -Algorithm SHA256` 前 16 位）
+- 哈希：`031BAE9A6002DE81`（`Get-FileHash -Algorithm SHA256` 前 16 位）
 - 首次运行会在 exe 同级生成 `config_cpp.ini`（设置）、`thumbdb2.dat`（缩略图缓存）、`sizecache.dat`（尺寸缓存）等文件，可随时删除，程序会重建
 - 排错：exe 同级 `stall.log` 记卡顿、`crash_*.log` + `crash_*.dmp` 记崩溃现场；要更详细的日志，启动前设置环境变量 `READER_LOG=1`
 - 源码在 `cpp/`，构建依赖见 `cpp/THIRD_PARTY.md`；发版流程见 `cpp/README.md` 顶部

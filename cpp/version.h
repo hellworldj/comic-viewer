@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 11
-#define APP_VER_PATCH 9
+#define APP_VER_PATCH 10
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.11.9"
-#define APP_VER_WSTR L"3.11.9"
+#define APP_VER_STR  "3.11.10"
+#define APP_VER_WSTR L"3.11.10"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
-#define APP_VER_DATE "2026-12-14"
-#define APP_VER_DATE_WSTR L"2026-12-14"
+#define APP_VER_DATE "2026-12-15"
+#define APP_VER_DATE_WSTR L"2026-12-15"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE L"预读缩略图断点续扫：扫到哪页按目录记进 ini（每 20 张落一次、退出再落一次），重开同目录按文件名找回继续，不再从第 0 页重来；手动「立即从头」作废旧记录"
+#define APP_VER_NOTE L"缩略图缓存命中改为批量直装：一拍最多挂 40 张已有的，不再按 300ms 一张傻走，整本早已缩完的目录几秒就铺满；没缓存的才按慢节奏一张张缩"
 #define APP_VER_NOTE_WSTR APP_VER_NOTE
 
 #endif // VIEWER_VERSION_H
