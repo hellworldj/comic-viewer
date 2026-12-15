@@ -1,4 +1,4 @@
-// 连续看图工具 · C++ 原生版 v3.7.0（Win7 SP1 / 10 / 11 x64）
+﻿// 连续看图工具 · C++ 原生版 v3.7.0（Win7 SP1 / 10 / 11 x64）
 // Win32 + WIC 解码 + GDI 双缓冲 + 内置 zip/cbz 解压（miniz）
 // 默认单栏浏览图；双击切三栏（目录树 / 缩略图 / 浏览图）
 #define _WIN32_WINNT 0x0601
@@ -957,6 +957,9 @@ struct App {
     int uiPx, smallPx, dpi, rowH;
 
     std::thread worker;
+    std::vector<std::thread> workers;   // 解码线程池（数量 = decThreads，默认 4）
+    int decThreads = 4;                 // ini [app] threads：1~8
+    int cacheMB = 800;                  // ini [app] cachemb：解码缓存的字节上限（MB）
     std::mutex m;
     // zip 的读取（miniz extract）和「关包」（mz_zip_reader_end + 删对象）必须互斥：
     // 以前回上级目录时 UI 线程直接 CloseAllZips，后台解码线程正在同一个包里抽条目，
@@ -2243,7 +2246,7 @@ static void SyncVisible() {
     Evict();                 // 先把屏幕外的大图释放掉，否则下面按内存预算一算就超，页永远投不出去
     int top = g.scroll, bottom = g.scroll + PageAreaH();
     int ahead = g.batch > 0 ? g.batch : 6;
-    long long budget = 700LL * 1000 * 1000;
+    long long budget = (long long)g.cacheMB * 1000 * 1000;   // 上限可调：ini [app] cachemb，默认 800MB
     long long used = 0;
     std::unique_lock<std::mutex> lk(g.m);    if ((int)g.pendPage.size() != (int)g.pages.size())
         g.pendPage.assign(g.pages.size(), 0);
@@ -2919,7 +2922,7 @@ static void GifTick() {
 }
 
 static void Evict() {
-    long long budget = 700LL * 1000 * 1000;
+    long long budget = (long long)g.cacheMB * 1000 * 1000;   // 上限可调：ini [app] cachemb，默认 800MB
     long long used = 0;
     int top = g.scroll, bottom = g.scroll + PageAreaH();
     for (size_t i = 0; i < g.pages.size(); i++) {
@@ -6923,6 +6926,8 @@ static void SaveConfig() {
     WritePrivateProfileStringW(L"app", L"root", g.rootDir.c_str(), f.c_str());
     swprintf(b, 64, L"%d", g.fontLevel); WritePrivateProfileStringW(L"app", L"font", b, f.c_str());
     swprintf(b, 64, L"%d", g.batch); WritePrivateProfileStringW(L"app", L"batch", b, f.c_str());
+    swprintf(b, 64, L"%d", g.decThreads); WritePrivateProfileStringW(L"app", L"threads", b, f.c_str());
+    swprintf(b, 64, L"%d", g.cacheMB); WritePrivateProfileStringW(L"app", L"cachemb", b, f.c_str());
     swprintf(b, 64, L"%d", g.autoExif ? 1 : 0); WritePrivateProfileStringW(L"app", L"exif", b, f.c_str());
     swprintf(b, 64, L"%d", g.mode); WritePrivateProfileStringW(L"app", L"mode", b, f.c_str());
     swprintf(b, 64, L"%d", g.fixedW); WritePrivateProfileStringW(L"app", L"width", b, f.c_str());
@@ -6988,6 +6993,13 @@ static void LoadConfig() {
     g.rootDir = buf;
     g.fontLevel = IniInt(L"app", L"font", 2);
     g.batch = IniInt(L"app", L"batch", 10);
+    // 解码线程数与缓存上限（规格要求 4 线程 / 800MB 可调）
+    g.decThreads = IniInt(L"app", L"threads", 4);
+    if (g.decThreads < 1) g.decThreads = 1;
+    if (g.decThreads > 8) g.decThreads = 8;
+    g.cacheMB = IniInt(L"app", L"cachemb", 800);
+    if (g.cacheMB < 100) g.cacheMB = 100;
+    if (g.cacheMB > 4000) g.cacheMB = 4000;
     // 默认按 EXIF 摆正：手机拍的照片不这么做会躺倒，跟缩略图对不上；要还原可右键关掉
     g.autoExif = IniInt(L"app", L"exif", 1) != 0;
     LogL(std::wstring(L"boot autoExif=") + (g.autoExif ? L"1" : L"0") + L" ini=" + IniPath());
@@ -10268,7 +10280,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g.quit = true;
             g.cv.notify_all();
         }
-        if (g.worker.joinable()) g.worker.join();
+        for (size_t i = 0; i < g.workers.size(); i++)
+        if (g.workers[i].joinable()) g.workers[i].join();
+    if (g.worker.joinable()) g.worker.join();
         {
             std::unique_lock<std::mutex> lk(g.m);
             for (size_t i = 0; i < g.pages.size(); i++) {
@@ -10397,7 +10411,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
 
     g.dumpOnPaint = GetEnvironmentVariableW(L"READER_DUMP", nullptr, 0) > 0;
-    g.worker = std::thread(WorkerLoop);
+    {
+        int n = g.decThreads;
+        if (n < 1) n = 1;
+        if (n > 8) n = 8;
+        g.workers.clear();
+        for (int i = 0; i < n; i++) g.workers.push_back(std::thread(WorkerLoop));
+        LogL(L"解码线程数=" + std::to_wstring(n) + L" 缓存上限=" + std::to_wstring(g.cacheMB) + L"MB");
+    }
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
