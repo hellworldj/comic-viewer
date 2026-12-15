@@ -33,6 +33,8 @@
 #include <webp/decode.h>
 #include <webp/demux.h>
 #include <webp/encode.h>
+#include <archive.h>            // libarchive：7z / rar / cbr 进程内直读（不落盘解压）
+#include <archive_entry.h>
 
 // ---------------------------------------------------------------- 小工具
 template <class T> struct Com {
@@ -767,12 +769,24 @@ struct ZipArc {
     ZipArc() : h(INVALID_HANDLE_VALUE), open(false) { ZeroMemory(&z, sizeof(z)); }
 };
 
+// libarchive 打开的一个 7z / rar / cbr：直接读包内条目到内存，不解压到磁盘。
+// 条目按「第几个非目录条目」编号；顺序读时往下跳，往回读就重开包从头数（rar/7z 不能随机定位）
+struct LibArc {
+    std::wstring path;
+    struct archive* a;
+    int cur;                    // 已经从包里读过多少个非目录条目（0 = 还没开始）
+    std::mutex m;               // 同一个包可能被探测线程和正图线程一起读
+    LibArc() : a(nullptr), cur(0) {}
+};
+
 struct Page {
     std::wstring name;
     std::wstring fmt;
     std::wstring sizeText;
     std::wstring fsPath;    // 磁盘文件；zip 条目时为空
     int zipIdx;             // zip 条目序号，-1 表示不是 zip
+    int libArc;             // libarchive 包下标（7z/rar/cbr），-1 表示不是
+    int libIdx;             // 该包内「第几个非目录条目」，0 起
     int zipArc;             // 所属 g.zips 下标
     int srcIdx;             // 所属 source 下标
     int frameIdx;           // 多页 gif/tiff 的帧号（0 起）
@@ -793,7 +807,7 @@ struct Page {
     bool thumbFailed;
     int probePend;          // 尺寸探测已投到后台，等结果回来
     int thumbOrient;        // 这张缩略图是按哪个 EXIF 方向解出来的（0 = 还没有缩略图）
-    Page() : zipIdx(-1), zipArc(-1), srcIdx(0), frameIdx(0), rot(0), natW(0), natH(0),
+    Page() : zipIdx(-1), libArc(-1), libIdx(-1), zipArc(-1), srcIdx(0), frameIdx(0), rot(0), natW(0), natH(0),
              orientation(1), failed(false), dispW(0), dispH(0), y(0), decW(0), decH(0), decodedW(0),
              bandCount(0), bandDispH(0), bandsDone(0), thumbFailed(false), probePend(0), thumbOrient(0) {}
 
@@ -967,6 +981,7 @@ struct App {
     std::wstring stHint;
 
     std::vector<ZipArc*> zips;     // 所有打开过的 zip/cbz（连读时要多个并存）
+    std::vector<LibArc*> libarcs;  // 所有打开过的 7z/rar/cbr（libarchive 直读）
     std::vector<Source> sources;   // 当前播放列表：当前书 + 连读追加的下一本
     int curSrc;
     int chainIdx;                  // 连读链上「现在这本」在 sources 里的下标；curSrc 只在打开时置 0，不跟着连读走
@@ -1425,8 +1440,111 @@ static bool ZipEntryData(int arc, int idx, std::vector<unsigned char>& out) {
     return true;
 }
 
+// ---------------------------------------------------------------- libarchive（7z / rar / cbr）
+static std::mutex g_libM;        // 包列表本身：加包 / 关包 与后台读互斥（关包时等它读完再删）
+static void LibArcClose(LibArc* L) {
+    if (!L) return;
+    if (L->a) { archive_read_free(L->a); L->a = nullptr; }
+    L->cur = 0;
+}
+
+static int LibArcFind(const std::wstring& path) {
+    for (size_t i = 0; i < g.libarcs.size(); i++)
+        if (_wcsicmp(g.libarcs[i]->path.c_str(), path.c_str()) == 0) return (int)i;
+    return -1;
+}
+
+// 新开（或复位）一个包，停在第一个条目之前
+static bool LibArcOpen(LibArc* L) {
+    LibArcClose(L);
+    struct archive* a = archive_read_new();
+    archive_read_support_format_7zip(a);
+    archive_read_support_format_rar(a);
+    archive_read_support_format_rar5(a);
+    archive_read_support_filter_all(a);
+    if (archive_read_open_filename_w(a, L->path.c_str(), 64 * 1024) != ARCHIVE_OK) {
+        const char* es = archive_error_string(a);
+        LogL(L"libarchive 打不开 " + L->path + L" : " + (es ? Utf8ToWide(es) : L"?"));
+        archive_read_free(a);
+        return false;
+    }
+    L->a = a;
+    L->cur = 0;
+    return true;
+}
+
+static int AddLibArc(const std::wstring& path) {
+    std::lock_guard<std::mutex> gl(g_libM);
+    int i = LibArcFind(path);
+    if (i >= 0) return i;
+    LibArc* L = new LibArc();
+    L->path = path;
+    g.libarcs.push_back(L);
+    return (int)g.libarcs.size() - 1;
+}
+
+static void CloseAllLibArcs() {
+    std::lock_guard<std::mutex> gl(g_libM);
+    for (size_t i = 0; i < g.libarcs.size(); i++) {
+        {
+            std::lock_guard<std::mutex> lk(g.libarcs[i]->m);
+            LibArcClose(g.libarcs[i]);
+        }
+        delete g.libarcs[i];
+    }
+    g.libarcs.clear();
+}
+
+// 条目名：libarchive 给的是 UTF-8，转成宽字符再判断是不是图片
+static std::wstring LibEntryNameW(struct archive_entry* e) {
+    const char* n = archive_entry_pathname_utf8(e);
+    if (!n) n = archive_entry_pathname(e);
+    return n ? Utf8ToWide(n) : std::wstring();
+}
+
+// 读第 idx 个非目录条目的内容到内存（顺序往下跳，往回读就重开包）
+static bool LibArcEntryBytes(int ai, int idx, std::vector<unsigned char>& out) {
+    out.clear();
+    if (ai < 0 || ai >= (int)g.libarcs.size() || idx < 0) return false;
+    std::lock_guard<std::mutex> gl(g_libM);        // 防止 CloseAllLibArcs 把对象删掉
+    LibArc* L = g.libarcs[ai];
+    std::lock_guard<std::mutex> lk(L->m);
+    if (!L->a || L->cur > idx) { if (!LibArcOpen(L)) return false; }
+
+    struct archive_entry* e = nullptr;
+    while (L->cur < idx) {
+        int r = archive_read_next_header(L->a, &e);
+        if (r != ARCHIVE_OK) { LibArcClose(L); return false; }
+        archive_read_data_skip(L->a);
+        if (archive_entry_filetype(e) != AE_IFDIR) L->cur++;
+    }
+    int r = archive_read_next_header(L->a, &e);
+    while (r == ARCHIVE_OK && archive_entry_filetype(e) == AE_IFDIR)
+        r = archive_read_next_header(L->a, &e);
+    if (r != ARCHIVE_OK) { LibArcClose(L); return false; }
+
+    long long sz = (long long)archive_entry_size(e);
+    if (sz <= 0 || sz > 512LL * 1024 * 1024) { archive_read_data_skip(L->a); return false; }
+    out.resize((size_t)sz);
+    size_t got = 0;
+    while (got < out.size()) {
+        long long n = archive_read_data(L->a, out.data() + got, out.size() - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    L->cur = idx + 1;
+    if (got != out.size()) {
+        LogL(L"libarchive 读条目不完整 " + L->path + L" #" + std::to_wstring(idx));
+        out.clear();
+        LibArcClose(L);
+        return false;
+    }
+    return true;
+}
+
 static bool PageImageBytes(const Page& p, std::vector<unsigned char>& out) {
     out.clear();
+    if (p.libArc >= 0) return LibArcEntryBytes(p.libArc, p.libIdx, out);   // 7z / rar / cbr 进程内直读
     if (p.zipIdx >= 0) return ZipEntryData(p.zipArc, p.zipIdx, out);
     DWORD t0 = GetTickCount();
     HANDLE h = CreateFileW(p.fsPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -1541,7 +1659,19 @@ static bool DecodePage(const Page& p, int targetW, int orient, int band, Dib& ou
         }
     }
     bool ok = false;
-    if (p.zipIdx >= 0) {
+    if (p.libArc >= 0 && p.libIdx >= 0) {
+        // libarchive 包（7z/rar/cbr/zip）里的条目：按编号取出条目字节后走内存解码
+        std::vector<unsigned char> data;
+        if (LibArcEntryBytes(p.libArc, p.libIdx, data)) {
+            Com<IWICBitmapDecoder> dec;
+            int w = 0, h = 0, o = 1;
+            if (WicOpenMem(data.data(), data.size(), p.frameIdx, dec, w, h, o)) {
+                Com<IWICBitmapFrameDecode> fr;
+                if (SUCCEEDED(dec->GetFrame((UINT)p.frameIdx, &fr)))
+                    ok = DecodeFrameEx(fr, targetW, orient, p.rot, band, p.bandDispH, p.dispH, out);
+            }
+        }
+    } else if (p.zipIdx >= 0) {
         std::vector<unsigned char> data;
         if (ZipEntryData(p.zipArc, p.zipIdx, data)) {
             Com<IWICBitmapDecoder> dec;
@@ -1625,6 +1755,7 @@ static void WorkerLoop() {
                 Page& pg = g.pages[job.idx];
                 if (pg.natW > 0 || pg.natH > 0) { pg.probePend = 0; continue; }
                 cp.fsPath = pg.fsPath; cp.zipIdx = pg.zipIdx; cp.zipArc = pg.zipArc;
+    cp.libArc = pg.libArc; cp.libIdx = pg.libIdx;
                 cp.name = pg.name; cp.fmt = pg.fmt; cp.sizeText = pg.sizeText;
             }
             int frames = 1;
@@ -1669,8 +1800,12 @@ static void WorkerLoop() {
                 if (!pg.bandReady.empty() && pg.bandReady[job.band]) continue;
             }
             src.fsPath = pg.fsPath;
+            src.name = pg.name;
+            src.fmt = pg.fmt;
             src.zipIdx = pg.zipIdx;
             src.zipArc = pg.zipArc;
+            src.libArc = pg.libArc;
+            src.libIdx = pg.libIdx;
             src.frameIdx = pg.frameIdx;
             src.rot = pg.rot;
             src.bandDispH = pg.bandDispH;
@@ -1680,9 +1815,11 @@ static void WorkerLoop() {
                 wchar_t b[32];
                 swprintf(b, 32, L"|%d|%d", pg.rot, job.targetW);
                 std::lock_guard<std::mutex> zl(g.zipM);   // 取包路径也在这把锁下，防止和 CloseAllZips 撞车
-                cacheKey = (pg.zipIdx >= 0 && pg.zipArc >= 0 && pg.zipArc < (int)g.zips.size()
-                            ? g.zips[pg.zipArc]->path + L"#" + pg.name
-                            : pg.fsPath) + L"|" + pg.sizeText + b + (g.autoExif ? L"|e" : L"|n")
+                std::wstring srcKey;
+                if (pg.libArc >= 0 && pg.libArc < (int)g.libarcs.size()) srcKey = g.libarcs[pg.libArc]->path + L"#" + pg.name;
+                else if (pg.zipIdx >= 0 && pg.zipArc >= 0 && pg.zipArc < (int)g.zips.size()) srcKey = g.zips[pg.zipArc]->path + L"#" + pg.name;
+                else srcKey = pg.fsPath;
+                cacheKey = srcKey + L"|" + pg.sizeText + b + (g.autoExif ? L"|e" : L"|n")
                             + std::to_wstring(src.orientation);   // 方向也进键：e1 和 e6 不是同一张缩略图
             }
         }
@@ -1692,7 +1829,7 @@ static void WorkerLoop() {
         bool fromCache = false;      // 命中 thumbdb2：只是把 RAW 从库里读出来建位图，没有重新解码
         DWORD tDec = GetTickCount();
         std::wstring what = (job.kind == 1 ? L"缩略图 " : L"整页 ") +
-                            (src.fsPath.empty() ? src.zipArc >= 0 ? L"zip条目" : L"?" : src.fsPath);
+                            (src.fsPath.empty() ? (src.libArc >= 0 ? L"包条目" : (src.zipArc >= 0 ? L"zip条目" : L"?")) : src.fsPath);
         DiagOp(what);
         if (job.kind == 1 && !cacheKey.empty()) {
             Dib c;
@@ -3277,6 +3414,7 @@ static void CloseAllZips() {
         delete g.zips[i];
     }
     g.zips.clear();
+    CloseAllLibArcs();          // 7z/rar 的包句柄一起放掉
 }
 
 // miniz 的自定义随机读回调：按偏移 ReadFile，不落整包内存
@@ -3363,6 +3501,67 @@ static bool ListZipImages(int arc, std::vector<Page>& out) {
     return true;
 }
 
+// 7z / rar / cbr：列出图片条目。编号必须和 LibArcEntryBytes 的「非目录条目序号」完全一致，
+// 否则读的时候会错位（这次统一用「遇到第几个非目录条目」当下标）
+static bool ListLibImages(int ai, std::vector<Page>& out) {
+    out.clear();
+    if (ai < 0 || ai >= (int)g.libarcs.size()) return false;
+    std::lock_guard<std::mutex> gl(g_libM);
+    LibArc* L = g.libarcs[ai];
+    std::lock_guard<std::mutex> lk(L->m);
+    if (!LibArcOpen(L)) return false;
+    struct Ent { std::wstring name; int idx; unsigned long long usize; unsigned long long t; };
+    std::vector<Ent> ents;
+    struct archive_entry* e = nullptr;
+    int nonDir = 0;
+    int r = archive_read_next_header(L->a, &e);
+    while (r == ARCHIVE_OK) {
+        bool isDir = (archive_entry_filetype(e) == AE_IFDIR);
+        std::wstring name = isDir ? std::wstring() : LibEntryNameW(e);
+        archive_read_data_skip(L->a);
+        if (!isDir) {
+            if (!name.empty() && IsImage(name)) {
+                std::wstring low = name;
+                for (size_t k = 0; k < low.size(); k++) low[k] = towlower(low[k]);
+                if (low.find(L"__macosx") == std::wstring::npos) {
+                    Ent en;
+                    en.name = name;
+                    en.idx = nonDir;
+                    en.usize = (unsigned long long)archive_entry_size(e);
+                    en.t = (unsigned long long)archive_entry_mtime(e);
+                    ents.push_back(en);
+                }
+            }
+            nonDir++;
+        }
+        r = archive_read_next_header(L->a, &e);
+    }
+    L->cur = nonDir;
+    // 加密包 / 半截包：直接判定打不开，避免列出页面后一片解码失败
+    if (archive_read_has_encrypted_entries(L->a) == 1) {
+        LogL(L"libarchive 包已加密，跳过");
+        return false;
+    }
+    if (r != ARCHIVE_EOF) {
+        LogL(L"libarchive 包读到一半出错，判定为损坏，跳过");
+        return false;
+    }
+    std::sort(ents.begin(), ents.end(), [](const Ent& a, const Ent& b) {
+        return NameLessMode(a.name, a.t, b.name, b.t);
+    });
+    for (size_t i = 0; i < ents.size(); i++) {
+        Page p;
+        p.name = ents[i].name;
+        p.libArc = ai;
+        p.libIdx = ents[i].idx;
+        std::wstring ex = LowerExt(ents[i].name);
+        for (size_t k = 0; k < ex.size(); k++) ex[k] = towupper(ex[k]);
+        p.fmt = ex;
+        p.sizeText = HumanSize(ents[i].usize);
+        out.push_back(p);
+    }
+    return true;
+}
 // 探测单页真实尺寸/朝向；frames 回传帧数，多帧展开交给调用方
 // ---------------------------------------------------------------- 尺寸缓存
 // E: 这种慢盘（网络盘/WSL 挂载）上，一张一张读文件头探尺寸能慢到几秒/几十张，
@@ -3696,6 +3895,64 @@ static std::wstring ScanSection(const std::wstring& dir) {
     wchar_t b[64];
     swprintf(b, 64, L"scan%016llx", ScanDirHash(dir));
     return b;
+}
+
+// ---------------------------------------------------------------- 每本书各自的阅读位置
+// 以前只有一个全局 [app] pos：换一本看就把上一本的位置顶掉了，回到那本要从头翻。
+// 现在按「书的身份」（目录全路径 / 压缩包全路径）分开记：
+//   [pos%016llx]
+//   p=顶部页序号   r=页内千分比（0..1000）   path=人类可读路径（只为看 ini 时好认）
+// 记千分比而不是绝对像素，是因为换窗口大小 / 换看图模式后每页高度会变，
+// 按比例还原才不会跳到别处。
+static std::wstring PosSectionOf(const std::wstring& book) {
+    wchar_t b[64];
+    swprintf(b, 64, L"pos%016llx", ScanDirHash(book));
+    return b;
+}
+
+// 当前这本书的身份：连读链上「现在这本」的原始路径（压缩包解出来的目录也回到包本身）
+static std::wstring BookPathNow() {
+    if (!g.sources.empty() && g.curSrc >= 0 && g.curSrc < (int)g.sources.size() &&
+        !g.sources[g.curSrc].origin.empty())
+        return g.sources[g.curSrc].origin;
+    return g.dir;
+}
+
+// 把当前位置存进当前这本书的段里（换书 / 退出 / 关窗时调）
+static void SavePosNow() {
+    if (g.pages.empty()) return;
+    std::wstring book = BookPathNow();
+    if (book.empty()) return;
+    std::wstring sec = PosSectionOf(book);
+    std::wstring f = IniPath();
+    int top = TopPageIndex();
+    if (top < 0 || top >= (int)g.pages.size()) top = 0;
+    int off = g.scroll - g.pages[top].y;
+    int hh = g.pages[top].dispH > 0 ? g.pages[top].dispH : 1;
+    int permil = (int)((long long)off * 1000 / hh);
+    if (permil < 0) permil = 0;
+    if (permil > 1000) permil = 1000;
+    wchar_t b[32];
+    swprintf(b, 32, L"%d", top);    WritePrivateProfileStringW(sec.c_str(), L"p", b, f.c_str());
+    swprintf(b, 32, L"%d", permil); WritePrivateProfileStringW(sec.c_str(), L"r", b, f.c_str());
+    WritePrivateProfileStringW(sec.c_str(), L"path", book.c_str(), f.c_str());
+}
+
+// 打开一本书后还原它自己的位置；没有记录就停在开头，返回 false
+static bool RestorePosFor(const std::wstring& book) {
+    if (book.empty() || g.pages.empty()) return false;
+    std::wstring sec = PosSectionOf(book);
+    std::wstring f = IniPath();
+    int idx = (int)GetPrivateProfileIntW(sec.c_str(), L"p", 0, f.c_str());
+    int permil = (int)GetPrivateProfileIntW(sec.c_str(), L"r", 0, f.c_str());
+    if (idx < 0) idx = 0;
+    if (idx >= (int)g.pages.size()) idx = (int)g.pages.size() - 1;
+    int hh = g.pages[idx].dispH > 0 ? g.pages[idx].dispH : 1;
+    if (permil < 0) permil = 0;
+    if (permil > 1000) permil = 1000;
+    int y = g.pages[idx].y + (int)((long long)permil * hh / 1000);
+    ScrollTo(y);
+    return true;
 }
 
 static void SaveScanProgress() {
@@ -4560,10 +4817,10 @@ static void AfterLoad(const std::wstring* jumpToName) {
         }
     }
     if (!jumpToName && g.pendingRestore) {
+        // 每本书各自的位置：有记录就回到那本书上次看到的地方（页内位置按千分比还原），
+        // 没记录就停在开头。以前那个全局 [app] pos 不再用，同一本不会再被别的书顶掉。
         g.pendingRestore = false;
-        if (!g.posDir.empty() && _wcsicmp(g.posDir.c_str(), g.dir.c_str()) == 0 &&
-            g.posPage > 0 && g.posPage < (int)g.pages.size())
-            GotoPage(g.posPage);
+        RestorePosFor(BookPathNow());
     }
 }
 
@@ -4682,6 +4939,7 @@ static void LoadDir(const std::wstring& dir, const std::wstring* jumpTo) {
 
 static bool LoadZipFile(const std::wstring& path) {
     bool sameBook = ReopeningSameBook(1, path);  // 换排序重扫同一个包时，排序得留着
+    if (!sameBook) { SavePosNow(); g.pendingRestore = true; }   // 上一本的位置存下来，这本打开后按它自己的记录还原
     // 进压缩包前把外层目录当时的排序记下来，返回上级时还回去
     std::wstring prevDir;
     if (!sameBook && !g.sources.empty() && g.curSrc >= 0 && g.curSrc < (int)g.sources.size() &&
@@ -4850,26 +5108,49 @@ static std::wstring ExtractArchive(const std::wstring& arc, std::wstring* err) {
     return dest;
 }
 
+// 7z / rar / cbr：先用 libarchive 进程内直读（不落盘、不依赖外部 7z/WinRAR）；
+// 只有 libarchive 打不开（比如少见的压缩方法 / 加密包）才退回外部解压到缓存的兜底路。
 static bool LoadExtArchive(const std::wstring& path) {
+    bool sameBook = ReopeningSameBook(3, path);
+    if (!sameBook) { SavePosNow(); g.pendingRestore = true; }
+    std::wstring prevDir;
+    if (!sameBook && !g.sources.empty() && g.curSrc >= 0 && g.curSrc < (int)g.sources.size() &&
+        g.sources[g.curSrc].kind == 0)
+        prevDir = g.sources[g.curSrc].path;
     ClearPages();
     ResetSources();
+    if (!sameBook) {
+        if (!prevDir.empty()) DirSortRemember(prevDir, g.sortMode);
+        NormalizeSortOnOpen();
+    }
     g.extras.clear();
+    g.dir = DirNameOf(path);
+    g.arcLabel = FileNameOf(path);
+    CollapseToBranch(g.dir);
+    ExpandAncestors(g.dir);
+
+    int ai = AddLibArc(path);
+    if (ai >= 0 && ListLibImages(ai, g.pages) && !g.pages.empty()) {
+        LogL(L"LoadExtArchive 直读 [" + path + L"] pages=" + std::to_wstring(g.pages.size()) +
+             L" libarc=" + std::to_wstring(ai));
+        PushSource(3, path, FileNameOf(path), path, ai);
+        AfterLoad(nullptr);
+        return true;
+    }
+
+    // 兜底：外部 7z / WinRAR / UnRAR 解到缓存目录再当文件夹读
+    LogL(L"LoadExtArchive 直读失败，改用外部解压 [" + path + L"]");
+    g.pages.clear();
     std::wstring err;
     std::wstring out = ExtractArchive(path, &err);
     if (out.empty()) {
-        g.dir = DirNameOf(path);
-        g.arcLabel = FileNameOf(path);
-        g.stFile = L"需要解压工具";
+        g.stFile = L"打不开这个压缩包";
         g.stInfo = err;
         BuildTree();
         UpdateScrollBar();
         InvalidateRect(g.hwnd, nullptr, FALSE);
         return false;
     }
-    g.dir = DirNameOf(path);
-    g.arcLabel = FileNameOf(path);
-    CollapseToBranch(g.dir);    // 进压缩包也算换文件夹，上一支同样收起
-    ExpandAncestors(g.dir);
     PushSource(2, out, FileNameOf(path), path, -1);
     ListImagesRecursive(out, L"", g.pages);
     if (g.pages.empty()) {
@@ -6646,6 +6927,7 @@ static void SaveConfig() {
     swprintf(b, 64, L"%d", g.mode); WritePrivateProfileStringW(L"app", L"mode", b, f.c_str());
     swprintf(b, 64, L"%d", g.fixedW); WritePrivateProfileStringW(L"app", L"width", b, f.c_str());
     swprintf(b, 64, L"%d", g.viewMode); WritePrivateProfileStringW(L"app", L"view", b, f.c_str());
+    SavePosNow();                 // 当前这本写进它自己的 [pos...] 段
     int top = TopPageIndex();
     if (top < 0) top = 0;
     swprintf(b, 64, L"%d", top); WritePrivateProfileStringW(L"app", L"pos", b, f.c_str());
@@ -6735,7 +7017,7 @@ static void LoadConfig() {
         }
     }
     g.posPage = IniInt(L"app", L"pos", 0);
-    g.continueNext = IniInt(L"app", L"comic", 0) != 0;   // 漫画模式默认关：读完这本就停
+    g.continueNext = IniInt(L"app", L"cont", IniInt(L"app", L"comic", 0)) != 0;   // 漫画模式默认关：读完这本就停
     g.showHidden = IniInt(L"app", L"hidden", 0) != 0;    // 隐藏文件默认不列
     g.rememberLast = IniInt(L"app", L"remember", 0) != 0; // 默认不记：每次启动回到默认目录 + 右侧 1/5 竖栏
     g.singleInst = IniInt(L"app", L"single", 0) != 0;     // 默认多开：和以前一样，每启动一次多一个窗口
@@ -8542,7 +8824,7 @@ static void RefreshCurrent() {
     g.pendingRestore = false;
     if (s.kind == 1) {
         LoadZipFile(s.origin);
-    } else if (s.kind == 2) {
+    } else if (s.kind == 2 || s.kind == 3) {
         LoadExtArchive(s.origin);
     } else {
         LoadDir(s.path, topName.empty() ? nullptr : &topName);
@@ -8565,7 +8847,8 @@ static bool NextSiblingBook(const std::wstring& origin, std::wstring* out, int* 
             if (DirHasFiles(Join(parent, n.c_str()))) items.push_back(n);
         } else {
             std::wstring e = LowerExt(n);
-            if (e == L"zip" || e == L"cbz") items.push_back(n);
+            if (e == L"zip" || e == L"cbz" || e == L"7z" || e == L"rar" || e == L"cbr")
+                items.push_back(n);
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -8611,9 +8894,18 @@ static void MaybeAppendNext() {
     std::vector<Page> more;
     int arc = -1;
     if (kind == 1) {
-        arc = AddZip(next);
-        if (arc < 0) { g.appending = false; return; }
-        ListZipImages(arc, more);
+        std::wstring ext = LowerExt(next);
+        if (ext == L"7z" || ext == L"rar" || ext == L"cbr") {
+            // 连读碰到 7z/rar/cbr：和直接打开走同一条 libarchive 直读路
+            arc = AddLibArc(next);
+            if (arc < 0) { g.appending = false; return; }
+            ListLibImages(arc, more);
+            kind = 3;
+        } else {
+            arc = AddZip(next);
+            if (arc < 0) { g.appending = false; return; }
+            ListZipImages(arc, more);
+        }
     } else {
         ListImages(next, more);
         if (more.empty()) ListImagesRecursive(next, L"", more);
