@@ -420,10 +420,24 @@ static int NaturalCmp(const std::wstring& a, const std::wstring& b) {
     return ra < rb ? -1 : 1;
 }
 
+// 名字里带「第12话 / 第3回 / 第100章 / 第5集」这类章节编号？带了就是普通正片，
+// 哪怕标题里恰好有「最后 / 完结」的字眼（如「第69话-阿姨的最后」）也不能算收尾章
+static bool HasChapterNo(const std::wstring& n) {
+    for (size_t i = 0; i + 1 < n.size(); i++) {
+        if (n[i] != L'第') continue;
+        size_t j = i + 1;
+        if (j >= n.size() || !iswdigit((unsigned int)n[j])) continue;
+        while (j < n.size() && iswdigit((unsigned int)n[j])) j++;
+        return true;                      // 第 + 数字，后面跟什么都不管，都当编号
+    }
+    return false;
+}
+
 // 「最终话 / 最后 / 完结 / 大结局 / 终章」这类收尾章节一律排到所有正常章节之后
 static bool IsFinalName(const std::wstring& raw) {
     std::wstring n = raw;
     for (size_t i = 0; i < n.size(); i++) n[i] = towlower(n[i]);
+    if (HasChapterNo(n)) return false;    // 有「第N话」编号的永远是正片，不压到最后
     // 只取最后一段名字（压缩包里的子目录也算）
     const wchar_t* words[] = {
         L"最终", L"最后", L"完结", L"大结局", L"终章", L"最终话", L"最后话",

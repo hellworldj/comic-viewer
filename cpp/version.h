@@ -10,18 +10,18 @@
 
 #define APP_VER_MAJOR 3
 #define APP_VER_MINOR 11
-#define APP_VER_PATCH 13
+#define APP_VER_PATCH 14
 
 // 字符串形式（窄字符给 rc、宽字符给 Win32）
-#define APP_VER_STR  "3.11.13"
-#define APP_VER_WSTR L"3.11.13"
+#define APP_VER_STR  "3.11.14"
+#define APP_VER_WSTR L"3.11.14"
 
 // 发版日期（写 yyyy-mm-dd，只给人看）
 #define APP_VER_DATE "2026-12-18"
 #define APP_VER_DATE_WSTR L"2026-12-18"
 
 // 每一版一句话的说明，用于「关于」框与 log
-#define APP_VER_NOTE L"缓存文件收进一个目录：默认 exe\\cache，thumbdb2.dat/.idx、thumbdir_00..49.idx、sizecache.dat、offscanprog.ini 都搬进去；ini [app] cachedir 可改成任意路径（右键「缓存目录」选），首次启动自动搬旧文件；另把缩略图库读句柄常开，命中不再每张 open/close"
+#define APP_VER_NOTE L"排序修正：名字里带「第N话/回/章/集」编号的一律按正片排，「最终话/完结篇」这类才压到最后；之前「第69话-阿姨的最后」因为含「最后」被误判成收尾章排到最后"
 #define APP_VER_NOTE_WSTR APP_VER_NOTE
 
 #endif // VIEWER_VERSION_H
